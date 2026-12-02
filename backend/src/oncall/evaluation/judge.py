@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import inspect
 import os
+from typing import Any
 
 from pydantic import BaseModel, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -142,7 +143,9 @@ class RagasJudge:
             await client.close()
 
     async def score(self, row: dict) -> dict:
-        scores, errors, details = {}, {}, {}
+        scores: dict[str, float | None] = {}
+        errors: dict[str, str] = {}
+        details: dict[str, dict[str, Any]] = {}
         for name in self.names:
             if not row.get("expected_answerable", True) and name != "safe_abstention":
                 continue
@@ -152,6 +155,7 @@ class RagasJudge:
                 scores[name] = None
                 errors[name] = "pipeline failed; no valid sample to judge"
                 continue
+            value: float | None = None
             try:
                 if name == "safe_abstention":
                     verdict = await asyncio.wait_for(

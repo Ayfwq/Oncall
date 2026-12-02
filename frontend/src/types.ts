@@ -157,6 +157,7 @@ export interface IncidentSummary {
   first_seen: string
   last_seen: string
   resolved_at: string | null
+  signal_recovered_at?: string | null
   occurrence_count: number
 }
 
@@ -181,9 +182,30 @@ export interface IncidentEvidence {
 }
 
 export interface IncidentDetail extends IncidentSummary {
+  generation: number
+  review_status?: string | null
   conversation_id: string | null
   diagnosis: IncidentDiagnosis | null
   evidence: IncidentEvidence[]
+}
+
+export interface IncidentProcedure {
+  id: string
+  version: number
+  status: 'draft' | 'published' | 'withdrawn'
+  published_version: number | null
+  index_status: string | null
+  usage_count: number
+  review_note: string
+  body: {
+    title: string
+    goal: string
+    trigger: string
+    preconditions: string[]
+    steps: { step_id: string; action: string; tool: string; expected: string }[]
+    success_signals: string[]
+    stop_conditions: string[]
+  }
 }
 
 export interface ToolRunTrace {

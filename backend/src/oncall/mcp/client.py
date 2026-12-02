@@ -11,8 +11,8 @@ from oncall.mcp.server import create_tool_server
 
 
 class MCPToolClient:
-    def __init__(self, session: AsyncSession):
-        self.backend = DiagnosticTools(session)
+    def __init__(self, session: AsyncSession, *, backend: DiagnosticTools | None = None):
+        self.backend = backend or DiagnosticTools(session)
 
     async def list_tools(self) -> list[dict]:
         async def no_execution(name: str, args: dict) -> ToolResult:

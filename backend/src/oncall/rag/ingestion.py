@@ -5,9 +5,11 @@ import hashlib
 import json
 import shutil
 from pathlib import Path
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import delete, select, text, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -206,10 +208,13 @@ class KnowledgeIngestor:
             )
             if doc_id is None:
                 return  # document/version removed concurrently; nothing left to persist
-            version_update = await self.session.execute(
-                update(KnowledgeDocumentVersion)
-                .where(KnowledgeDocumentVersion.id == version_id)
-                .values(status="failed", error=str(e)[:8000])
+            version_update = cast(
+                CursorResult[Any],
+                await self.session.execute(
+                    update(KnowledgeDocumentVersion)
+                    .where(KnowledgeDocumentVersion.id == version_id)
+                    .values(status="failed", error=str(e)[:8000])
+                ),
             )
             if version_update.rowcount == 0:
                 await self.session.rollback()

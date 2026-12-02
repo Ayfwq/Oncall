@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, select, tuple_, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from oncall.infrastructure.db.models import BackgroundJob
 
@@ -49,6 +52,20 @@ class JobQueue:
 
     async def claim(self, types: list[str], lease_seconds: int = 120) -> BackgroundJob | None:
         now = datetime.now().astimezone()
+        serial_types = ("incident_investigate", "incident_follow_up")
+        earlier = aliased(BackgroundJob)
+        predecessor = (
+            select(earlier.id)
+            .where(
+                earlier.type.in_(serial_types),
+                earlier.status.in_(("pending", "running")),
+                earlier.payload["incident_id"].astext
+                == BackgroundJob.payload["incident_id"].astext,
+                tuple_(earlier.priority, earlier.created_at, earlier.id)
+                < tuple_(BackgroundJob.priority, BackgroundJob.created_at, BackgroundJob.id),
+            )
+            .exists()
+        )
         stmt = (
             select(BackgroundJob)
             .where(
@@ -56,6 +73,7 @@ class JobQueue:
                 BackgroundJob.status.in_(["pending", "running"]),
                 BackgroundJob.available_at <= now,
                 or_(BackgroundJob.lease_until.is_(None), BackgroundJob.lease_until < now),
+                or_(BackgroundJob.type.not_in(serial_types), ~predecessor),
             )
             .order_by(BackgroundJob.priority.asc(), BackgroundJob.created_at.asc())
             .with_for_update(skip_locked=True)
@@ -71,35 +89,51 @@ class JobQueue:
         await self.session.refresh(job)
         return job
 
-    async def complete(self, job_id: UUID) -> None:
+    async def renew(self, job_id: UUID, attempt: int, lease_seconds: int) -> bool:
+        result = cast(
+            CursorResult[Any],
+            await self.session.execute(
+                update(BackgroundJob)
+                .where(
+                    BackgroundJob.id == job_id,
+                    BackgroundJob.status == "running",
+                    BackgroundJob.attempts == attempt,
+                )
+                .values(lease_until=datetime.now().astimezone() + timedelta(seconds=lease_seconds))
+            ),
+        )
+        await self.session.commit()
+        return bool(result.rowcount)
+
+    async def complete(self, job_id: UUID, *, attempt: int | None = None) -> None:
         # Core UPDATE is idempotent: if the job was deleted concurrently (e.g. a test
         # fixture or a future reaper removed it mid-run), it affects 0 rows silently.
-        await self.session.execute(
-            update(BackgroundJob)
-            .where(BackgroundJob.id == job_id)
-            .values(status="done", lease_until=None)
-        )
+        stmt = update(BackgroundJob).where(BackgroundJob.id == job_id)
+        if attempt is not None:
+            stmt = stmt.where(BackgroundJob.status == "running", BackgroundJob.attempts == attempt)
+        await self.session.execute(stmt.values(status="done", lease_until=None))
         try:
             await self.session.commit()
         except Exception:
             await self.session.rollback()
 
-    async def fail(self, job_id: UUID, error: str, retry_delay_seconds: int = 10) -> None:
+    async def fail(
+        self, job_id: UUID, error: str, retry_delay_seconds: int = 10, *, attempt: int | None = None
+    ) -> None:
         # A durable handler may leave the shared session in a rolled-back state after
         # a mid-flight failure. Reset, re-read by id, and mutate via Core UPDATE so a
         # concurrent delete of the job row can never take down the worker loop.
         await self.session.rollback()
-        row = (
-            await self.session.execute(
-                select(BackgroundJob.attempts, BackgroundJob.max_attempts).where(
-                    BackgroundJob.id == job_id
-                )
-            )
-        ).first()
+        stmt = select(BackgroundJob.attempts, BackgroundJob.max_attempts).where(
+            BackgroundJob.id == job_id
+        )
+        if attempt is not None:
+            stmt = stmt.where(BackgroundJob.status == "running", BackgroundJob.attempts == attempt)
+        row = (await self.session.execute(stmt.with_for_update())).first()
         if row is None:
             return
         attempts, max_attempts = row[0], row[1]
-        values = {"lease_until": None, "last_error": error[:8000]}
+        values: dict[str, Any] = {"lease_until": None, "last_error": error[:8000]}
         if attempts >= max_attempts:
             values["status"] = "dead"
         else:

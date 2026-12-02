@@ -16,8 +16,11 @@ $nodeExe = (Get-Command node -ErrorAction Stop).Source
 $logDir = Join-Path $root 'logs\local'
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 
-docker compose up -d
+docker compose up -d --wait
 if ($LASTEXITCODE -ne 0) { throw 'Failed to start database and vector-store containers.' }
+$alembic = Join-Path $venv 'alembic.exe'
+& $alembic -c backend/alembic.ini upgrade head
+if ($LASTEXITCODE -ne 0) { throw 'Failed to migrate the PostgreSQL schema.' }
 docker compose -f compose.local.monitoring.yaml up -d
 if ($LASTEXITCODE -ne 0) { throw 'Failed to start monitoring containers.' }
 

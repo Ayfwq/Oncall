@@ -12,6 +12,7 @@ from oncall.application.conversation_service import ConversationService
 from oncall.application.memory_policy import (
     count_tokens,
     message_tokens,
+    split_incident_turns,
     take_recent_whole_turns,
     trim_to_tokens,
 )
@@ -37,7 +38,8 @@ class ConversationMemoryService:
         latest = await cs.latest_summary(conversation_id)
         conv = await self.session.get(Conversation, conversation_id)
         rows = [
-            m for m in await cs.messages_after_summary(conversation_id, latest)
+            m
+            for m in await cs.messages_after_summary(conversation_id, latest)
             if m.role != "event"
             and not (conv and conv.type == "ops" and (m.metadata_json or {}).get("incident_id"))
         ]
@@ -132,7 +134,11 @@ class ConversationMemoryService:
         if not force and estimated_context < s.memory_compact_at_tokens:
             return latest
 
-        old, _recent = take_recent_whole_turns(rows, s.memory_recent_tokens)
+        old, _recent = (
+            split_incident_turns(rows, s.memory_recent_tokens)
+            if conv and conv.type == "incident"
+            else take_recent_whole_turns(rows, s.memory_recent_tokens)
+        )
         short_tail = force and not old and tail_tokens >= 128
         if short_tail:
             # The user explicitly requested compaction before the recent
@@ -162,6 +168,7 @@ class ConversationMemoryService:
         summary = ConversationSummary(
             conversation_id=conversation_id,
             through_message_id=old[-1].id,
+            through_seq=getattr(old[-1], "sequence", None),
             summary=summary_text,
             token_estimate=count_tokens(summary_text),
         )

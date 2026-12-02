@@ -48,6 +48,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:9900")
     ap.add_argument("--timeout", type=float, default=120)
+    ap.add_argument(
+        "--allow-feishu-notifications",
+        action="store_true",
+        help="allow the synthetic incident to send a Feishu notification; use only with a test chat",
+    )
     args = ap.parse_args()
     base = args.base_url.rstrip("/")
     client = httpx.Client(
@@ -65,6 +70,13 @@ def main() -> int:
         assert ready["environment"] == "development", (
             "dev incident trigger is disabled outside development"
         )
+        feishu = ready.get("feishu") or {}
+        if feishu.get("enabled") and feishu.get("configured"):
+            if not args.allow_feishu_notifications:
+                raise RuntimeError(
+                    "Feishu notifications are active. Disable them for this test environment, "
+                    "or pass --allow-feishu-notifications only when bound to a test chat."
+                )
 
         print("[3/10] create server + project")
         suffix = uuid.uuid4().hex[:8]

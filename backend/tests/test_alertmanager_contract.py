@@ -7,21 +7,27 @@ from oncall.application.incident_service import _group_key
 
 
 def _routes() -> set[tuple[str, str]]:
-    path = Path(__file__).parents[1] / "src/oncall/api/main.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    router_dir = Path(__file__).parents[1] / "src/oncall/api/routers"
     actual: set[tuple[str, str]] = set()
-    for node in tree.body:
-        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue
-        for decorator in node.decorator_list:
-            if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Attribute):
+    for path in router_dir.glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 continue
-            if not isinstance(decorator.func.value, ast.Name) or decorator.func.value.id != "app":
-                continue
-            if decorator.func.attr.lower() not in {"get", "post", "put", "patch", "delete"}:
-                continue
-            if decorator.args and isinstance(decorator.args[0], ast.Constant):
-                actual.add((decorator.func.attr.upper(), decorator.args[0].value))
+            for decorator in node.decorator_list:
+                if not isinstance(decorator, ast.Call) or not isinstance(
+                    decorator.func, ast.Attribute
+                ):
+                    continue
+                if (
+                    not isinstance(decorator.func.value, ast.Name)
+                    or decorator.func.value.id != "router"
+                ):
+                    continue
+                if decorator.func.attr.lower() not in {"get", "post", "put", "patch", "delete"}:
+                    continue
+                if decorator.args and isinstance(decorator.args[0], ast.Constant):
+                    actual.add((decorator.func.attr.upper(), decorator.args[0].value))
     return actual
 
 

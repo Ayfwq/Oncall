@@ -23,6 +23,44 @@ def scoped_client():
 
 
 @pytest.mark.asyncio
+async def test_incident_context_uses_only_the_incident_alert_snapshot():
+    from datetime import UTC, datetime
+
+    from oncall.mcp.backend import DiagnosticTools
+
+    project_id, incident_id, run_id = uuid4(), uuid4(), uuid4()
+    incident = SimpleNamespace(
+        id=incident_id,
+        project_id=project_id,
+        status="open",
+        severity="warning",
+        anomaly_type="latency",
+        resource_key="/orders",
+        summary="slow",
+        first_seen=datetime.now(UTC),
+        last_seen=datetime.now(UTC),
+    )
+    evidence = SimpleNamespace(
+        type="alertmanager",
+        source="alertmanager",
+        observed_at=datetime.now(UTC),
+        summary="orders",
+        data={"alerts": [{"fingerprint": "orders", "labels": {"route": "/orders"}}]},
+    )
+    db = SimpleNamespace(
+        get=AsyncMock(return_value=incident),
+        scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: [evidence])),
+        scalar=AsyncMock(return_value=evidence),
+    )
+    result = await DiagnosticTools(db)._incident_context(
+        ToolExecutionContext(project_id, incident_id, run_id)
+    )
+    assert result.ok
+    assert result.data["alerts"][0]["fingerprint"] == "orders"
+    assert db.scalars.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_agent_discovers_and_calls_over_mcp_with_injected_scope():
     client, scope = scoped_client()
     dispatched = AsyncMock(return_value=ToolResult(ok=True, summary="正常", data={"cpu": 42}))
@@ -80,9 +118,12 @@ async def test_streamable_http_auth_discovery_call_and_host_guard(monkeypatch):
     monkeypatch.setattr("oncall.mcp.http.execute_external", execute)
     endpoint = MCPHttpEndpoint()
     app = Starlette(routes=[Route("/api/mcp", endpoint, methods=["GET", "POST", "DELETE"])])
-    async with endpoint.lifespan(), httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
-    ) as http:
+    async with (
+        endpoint.lifespan(),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as http,
+    ):
         assert (await http.post("/api/mcp")).status_code == 401
         http.headers["Authorization"] = "Bearer wrong-secret"
         assert (await http.post("/api/mcp")).status_code == 401
@@ -117,9 +158,13 @@ async def test_external_mcp_refuses_invalid_bound_scope(monkeypatch, invalid_sco
     incident = SimpleNamespace(project_id=uuid4() if invalid_scope == "incident" else project_id)
     project = SimpleNamespace(user_id=uuid4() if invalid_scope == "project_owner" else user_id)
     db = SimpleNamespace(
-        get=AsyncMock(side_effect=lambda model, identity: {
-            Conversation: conversation, Incident: incident, Project: project
-        }[model]),
+        get=AsyncMock(
+            side_effect=lambda model, identity: {
+                Conversation: conversation,
+                Incident: incident,
+                Project: project,
+            }[model]
+        ),
         add=AsyncMock(),
     )
 
@@ -128,12 +173,13 @@ async def test_external_mcp_refuses_invalid_bound_scope(monkeypatch, invalid_sco
         yield db
 
     monkeypatch.setattr("oncall.mcp.http.SessionFactory", factory)
-    monkeypatch.setattr("oncall.mcp.http.get_settings", lambda: SimpleNamespace(
-        mcp_conversation_id=conversation_id
-    ))
-    monkeypatch.setattr("oncall.application.workspace_service.ensure_local_user", AsyncMock(
-        return_value=SimpleNamespace(id=user_id)
-    ))
+    monkeypatch.setattr(
+        "oncall.mcp.http.get_settings", lambda: SimpleNamespace(mcp_conversation_id=conversation_id)
+    )
+    monkeypatch.setattr(
+        "oncall.application.workspace_service.ensure_local_user",
+        AsyncMock(return_value=SimpleNamespace(id=user_id)),
+    )
     result = await execute_external("query_current_metrics", {})
     assert result.error_code == "MCP_SCOPE_INVALID"
     db.add.assert_not_called()
@@ -149,7 +195,7 @@ def test_every_tool_has_llm_visible_description_and_json_schema():
         assert "project_id" not in schema.get("properties", {})
         assert "incident_id" not in schema.get("properties", {})
         assert schema.get("additionalProperties") is False
-    assert len(public_tool_specs()) == 8
+    assert len(public_tool_specs()) == 9
 
 
 def test_tool_args_reject_scope_escape_and_bad_types():
@@ -190,5 +236,20 @@ def test_has_only_remote_read_tools():
         "search_knowledge",
         "search_logs",
         "query_database_health",
+        "search_slow_sql_logs",
         "query_runtime_resources",
     }
+
+
+def test_incident_metric_route_and_window_validation():
+    from oncall.integrations.prometheus_api import project_metric_promql
+
+    pid = uuid4()
+    window = {"start": "2026-09-18T10:00:00Z", "end": "2026-09-18T10:10:00Z"}
+    args = {"route": "/orders", "metrics": ["app.http.p95_ms"], **window}
+    assert validate_tool_args("query_metric_history", args)[0]
+    promql = project_metric_promql("app.http.p95_ms", pid, route="/orders")
+    assert f'project_id="{pid}"' in promql and 'route="/orders"' in promql
+    assert not validate_tool_args("query_metric_history", {**args, "minutes": 5})[0]
+    assert not validate_tool_args("search_slow_sql_logs", {"start": window["start"]})[0]
+    assert not validate_tool_args("search_logs", {**window, "end": window["start"]})[0]

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from oncall.application.conversation_service import ConversationService
 from oncall.infrastructure.db.models import (
     ChannelBinding,
     Conversation,
@@ -64,7 +64,16 @@ class OpsConversationService:
         return conv
 
     async def record_notification(self, user_id: UUID, notification: Notification) -> Message:
-        conv = await self.get_or_create(user_id)
+        conv = None
+        if destination := notification.payload.get("conversation_id"):
+            try:
+                conv = await self.session.get(Conversation, UUID(str(destination)))
+            except ValueError:
+                pass
+            if conv and (conv.user_id != user_id or conv.incident_id != notification.incident_id):
+                conv = None
+        if conv is None:
+            conv = await self.get_or_create(user_id)
         await self.session.flush()
         existing = await self.session.scalar(
             select(Message)
@@ -77,25 +86,23 @@ class OpsConversationService:
         if existing:
             return existing
         notification.payload = {**notification.payload, "conversation_id": str(conv.id)}
-        message = Message(
-            conversation_id=conv.id,
-            role="event",
-            content=str(
+        message = await ConversationService(self.session).add_message(
+            conv.id,
+            "event",
+            str(
                 notification.payload.get("text")
                 or notification.payload.get("summary")
                 or "告警更新"
             ),
             channel="monitor",
-            metadata_json={
+            metadata={
                 "notification_id": str(notification.id),
                 "incident_id": str(notification.incident_id) if notification.incident_id else None,
                 "kind": notification.payload.get("kind"),
             },
             created_at=notification.created_at,
+            commit=False,
         )
-        self.session.add(message)
-        conv.updated_at = datetime.now().astimezone()
-        await self.session.flush()
         return message
 
     async def backfill_notifications(self, user_id: UUID) -> int:
@@ -123,6 +130,9 @@ class OpsConversationService:
         )
         count = 0
         for notice in notices:
+            destination = notice.payload.get("conversation_id")
+            if destination and destination != str(conv.id):
+                continue
             if str(notice.id) not in existing_ids and notice.payload.get("kind") in {
                 "triggered",
                 "reopened",

@@ -42,7 +42,8 @@ class MonitoredServerService:
             .group_by(MonitoredServer.id)
             .order_by(MonitoredServer.updated_at.desc())
         )
-        return list((await self.session.execute(stmt)).all())
+        rows = (await self.session.execute(stmt)).all()
+        return [(row[0], int(row[1])) for row in rows]
 
     async def get(self, server_id: UUID, user_id: UUID | None = None) -> MonitoredServer | None:
         stmt = select(MonitoredServer).where(MonitoredServer.id == server_id)

@@ -275,18 +275,18 @@ class ProjectService:
             ).all()
         }
         for profile in dto.database_profiles:
-            row = existing_db.get(profile.id) if profile.id else None
-            if row is None:
-                row = ProjectDatabaseProfile(project_id=project_id)
-                self.session.add(row)
+            db_profile = existing_db.get(profile.id) if profile.id else None
+            if db_profile is None:
+                db_profile = ProjectDatabaseProfile(project_id=project_id)
+                self.session.add(db_profile)
             for field in ("type", "host", "port", "database", "username", "sslmode", "enabled"):
-                setattr(row, field, getattr(profile, field))
+                setattr(db_profile, field, getattr(profile, field))
             if profile.password is not None:
-                row.encrypted_password = self.box.encrypt(profile.password)
+                db_profile.encrypted_password = self.box.encrypt(profile.password)
         keep_db_ids = {x.id for x in dto.database_profiles if x.id}
-        for key, row in existing_db.items():
+        for key, db_row in existing_db.items():
             if key not in keep_db_ids:
-                await self.session.delete(row)
+                await self.session.delete(db_row)
 
     async def runtime_config(
         self, project_id: UUID, *, include_disabled: bool = False

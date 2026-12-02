@@ -270,14 +270,17 @@ class FeishuOutboxSender:
         # which may be 'chat_id' or 'open_id'). Otherwise fall back to the
         # first bound Feishu chat. Later questions from other chats must not
         # silently redirect every proactive alert to a different recipient.
-        default_target = self.s.feishu_default_receive_id
+        default_target: str | None = self.s.feishu_default_receive_id
+        default_type: str
         if default_target:
             default_type = self.s.feishu_default_receive_id_type
         else:
             default_type = "chat_id"
             binding = await self.session.scalar(
                 select(ChannelBinding)
-                .where(ChannelBinding.channel == "feishu", ChannelBinding.external_chat.is_not(None))
+                .where(
+                    ChannelBinding.channel == "feishu", ChannelBinding.external_chat.is_not(None)
+                )
                 .order_by(ChannelBinding.created_at.asc(), ChannelBinding.id.asc())
                 .limit(1)
             )

@@ -36,6 +36,7 @@ async def test_mock_chat_without_project_is_general_qa():
     ("message", "tool"),
     [
         ("查看最近错误日志", "search_logs"),
+        ("查看最近慢 SQL 日志", "search_slow_sql_logs"),
         ("PostgreSQL 数据库现在有锁吗", "query_database_health"),
         ("Docker 容器有没有 OOM", "query_runtime_resources"),
         ("API 指标正常吗", "query_current_metrics"),

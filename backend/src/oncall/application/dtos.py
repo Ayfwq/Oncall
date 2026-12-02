@@ -268,6 +268,13 @@ class ChatMessageDTO(BaseModel):
     content: str = Field(min_length=1, max_length=30000)
     channel: str = "web"
     incident_id: UUID | None = None
+    request_id: UUID | None = None
+    generation: int | None = Field(default=None, ge=1)
+
+
+class IncidentResolveDTO(BaseModel):
+    request_id: UUID | None = None
+    generation: int | None = Field(default=None, ge=1)
 
 
 class MemoryFactCreateDTO(BaseModel):

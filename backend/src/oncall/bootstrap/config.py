@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from dotenv import dotenv_values
@@ -34,22 +34,23 @@ class Settings(BaseSettings):
     model_display_name: str = "大语言模型"
     model_base_url: str = "https://api.siliconflow.cn/v1"
     model_api_key: str = ""
-    model_name: str = "deepseek-ai/DeepSeek-V4-Flash"
-    memory_context_window_tokens: int = Field(default=64000, ge=8192)
-    memory_compact_at_tokens: int = Field(default=44800, ge=4096)
-    memory_input_hard_limit_tokens: int = Field(default=48000, ge=4096)
-    memory_recent_tokens: int = Field(default=4000, ge=256)
-    memory_summary_tokens: int = Field(default=1500, ge=128)
+    model_name: str = "deepseek-ai/DeepSeek-V4.1-Flash"
+    memory_context_window_tokens: int = Field(default=300000, ge=8192)
+    memory_compact_at_tokens: int = Field(default=270000, ge=4096)
+    memory_input_hard_limit_tokens: int = Field(default=280000, ge=4096)
+    memory_recent_tokens: int = Field(default=20000, ge=256)
+    memory_summary_tokens: int = Field(default=4000, ge=128)
     memory_facts_tokens: int = Field(default=500, ge=0)
-    memory_post_compact_tokens: int = Field(default=6400, ge=1024)
+    memory_post_compact_tokens: int = Field(default=26000, ge=1024)
     memory_tokenizer_path: Path | None = None
+    agent_run_timeout_seconds: int = Field(default=180, ge=10, le=3600)
     embedding_base_url: str = "https://api.siliconflow.cn/v1"
     embedding_api_key: str = ""
-    embedding_model: str = "BAAI/bge-m3"
+    embedding_model: str = "Pro/BAAI/bge-m3"
     embedding_dimension: int = 1024
     rerank_base_url: str = "https://api.siliconflow.cn/v1/rerank"
     rerank_api_key: str = ""
-    rerank_model: str = "BAAI/bge-reranker-v2-m3"
+    rerank_model: str = "Qwen/Qwen3-Reranker-8B"
     feishu_enabled: bool = False
     feishu_app_id: str = ""
     feishu_app_secret: str = ""
@@ -83,6 +84,7 @@ class Settings(BaseSettings):
     prometheus_scrape_token: str = ""
     prometheus_proxy_application_scrapes: bool = True
     alertmanager_webhook_token: str = ""
+    alertmanager_source_id: str = "default"
     langgraph_strict_msgpack: bool = True
 
     @model_validator(mode="after")
@@ -92,7 +94,9 @@ class Settings(BaseSettings):
             < self.memory_input_hard_limit_tokens
             < self.memory_context_window_tokens
         ):
-            raise ValueError("memory thresholds must satisfy compact < input limit < context window")
+            raise ValueError(
+                "memory thresholds must satisfy compact < input limit < context window"
+            )
         if self.memory_recent_tokens + self.memory_summary_tokens + self.memory_facts_tokens > min(
             self.memory_post_compact_tokens, self.memory_context_window_tokens // 10
         ):
@@ -166,7 +170,7 @@ def get_settings() -> Settings:
             if (env_key := f"ONCALL_{field_name.upper()}") in file_values
             and file_values[env_key] is not None
         }
-        settings = Settings(**overrides)
+        settings = Settings(**cast(Any, overrides))
         settings.ensure_dirs()
         _cached_settings = settings
         _cached_settings_mtime_ns = mtime_ns

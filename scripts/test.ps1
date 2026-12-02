@@ -28,3 +28,7 @@ if ($marker) {
   Write-Host "== pytest layer: all =="
   uv run --no-sync pytest -q --durations=10 @requireServices
 }
+$pytestExitCode = $LASTEXITCODE
+if ($pytestExitCode -ne 0) {
+  throw "pytest layer '$Layer' failed with exit code $pytestExitCode."
+}

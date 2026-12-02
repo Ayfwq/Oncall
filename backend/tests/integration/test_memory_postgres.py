@@ -24,9 +24,7 @@ async def test_fact_survives_new_conversation_and_can_be_forgotten():
             second = await conversations.create(user_id, title="第二条对话")
             source = await conversations.add_message(first.id, "user", "请记住：回答时先给排查步骤")
             memory = LongTermMemoryService(db)
-            fact = await memory.remember(
-                user_id, "回答时先给排查步骤", source_message_id=source.id
-            )
+            fact = await memory.remember(user_id, "回答时先给排查步骤", source_message_id=source.id)
             assert fact.source_message_id == source.id
             assert [x["id"] for x in await memory.relevant(user_id, None, "如何排查？")] == [
                 str(fact.id)
@@ -59,7 +57,9 @@ async def test_compaction_persists_boundary_and_preserves_raw_history(monkeypatc
             conv = await conversations.create(user_id)
             for index in range(8):
                 await conversations.add_message(conv.id, "user", f"排查问题 {index} " + "甲" * 150)
-                await conversations.add_message(conv.id, "assistant", f"排查回答 {index} " + "乙" * 150)
+                await conversations.add_message(
+                    conv.id, "assistant", f"排查回答 {index} " + "乙" * 150
+                )
             all_messages = await conversations.messages(conv.id)
             summary = await ConversationMemoryService(db, SummaryModel()).compact_if_needed(
                 conv.id, context_tokens=4096
@@ -96,7 +96,9 @@ async def test_summary_boundary_keeps_only_uncompressed_messages():
             )
             db.add(summary)
             await db.commit()
-            assert [m.content for m in await conversations.messages_after_summary(conv.id, summary)] == [
+            assert [
+                m.content for m in await conversations.messages_after_summary(conv.id, summary)
+            ] == [
                 "新问题",
                 "新回答",
             ]

@@ -5,6 +5,7 @@ import math
 import random
 import statistics
 from pathlib import Path
+from typing import Any
 
 from oncall.evaluation.dataset import write_json
 
@@ -99,7 +100,7 @@ def report_data(
             label: summarize([row for row in rows if row.get(field) == label], metrics)
             for label in sorted({row.get(field, "general") for row in rows})
         }
-    comparison = None
+    comparison: dict[str, Any] | None = None
     if baseline is not None:
         comparison = {"comparable": True, "deltas": {}, "reasons": []}
         if not baseline.get("gate", {}).get("passed"):

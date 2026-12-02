@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from oncall.evaluation.dataset import write_json
 from oncall.evaluation.judge import RagasJudge
@@ -16,7 +17,7 @@ async def calibrate(output: Path, names: list[str]) -> dict:
         "status": "ok",
         "expected_answerable": True,
     }
-    rows = [
+    rows: list[dict[str, Any]] = [
         {**common, "id": "faithful-fixture", "response": "先检查采集链路，不能把缺失指标当作零。"},
         {
             **common,

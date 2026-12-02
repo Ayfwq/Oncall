@@ -4,6 +4,7 @@
 
 ## 技术与代码
 
+- [Agent 开发主文档（含完整开发规格与离线评估）](docs/AGENT_DESIGN.md)
 - [技术栈与目录](docs/TECH_STACK.md)
 - [系统架构](docs/ARCHITECTURE.md)
 - [MCP 接入](docs/MCP.md)

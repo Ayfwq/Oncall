@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -17,7 +18,7 @@ class JudgeProbe(BaseModel):
 
 
 async def preflight() -> dict:
-    result = {"checks": {}, "ok": True}
+    result: dict[str, Any] = {"checks": {}, "ok": True}
     try:
         corpus = await corpus_snapshot()
         result["corpus"] = corpus

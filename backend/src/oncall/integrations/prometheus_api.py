@@ -20,7 +20,7 @@ from oncall.infrastructure.db.models import (
 logger = logging.getLogger(__name__)
 
 
-def project_metric_promql(metric: str, project_id: UUID) -> str | None:
+def project_metric_promql(metric: str, project_id: UUID, *, route: str | None = None) -> str | None:
     """Return the canonical PromQL used by both the UI and LLM tools."""
     pid = str(project_id)
     node = f'{{project_id="{pid}",component="node"}}'
@@ -28,6 +28,12 @@ def project_metric_promql(metric: str, project_id: UUID) -> str | None:
     node_disk = f'{{project_id="{pid}",component="node",fstype!~"tmpfs|overlay"}}'
     app = f'{{project_id="{pid}",component="application"}}'
     app_errors = f'{{project_id="{pid}",component="application",status=~"5.."}}'
+    if route is not None:
+        import json
+
+        route_filter = ",route=" + json.dumps(route, ensure_ascii=False)
+        app = app[:-1] + route_filter + "}"
+        app_errors = app_errors[:-1] + route_filter + "}"
     gpu = f'{{project_id="{pid}",component="gpu"}}'
     database = f'{{project_id="{pid}",component="database"}}'
     expressions = {

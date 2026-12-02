@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import builtins
 import re
 from uuid import UUID
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from oncall.application.memory_policy import count_tokens
 from oncall.bootstrap.config import get_settings
@@ -44,7 +46,9 @@ class LongTermMemoryService:
         existing = await self.session.scalar(
             select(MemoryFact).where(
                 MemoryFact.user_id == user_id,
-                MemoryFact.project_id == project_id if project_id else MemoryFact.project_id.is_(None),
+                MemoryFact.project_id == project_id
+                if project_id
+                else MemoryFact.project_id.is_(None),
                 MemoryFact.content == content,
                 MemoryFact.active.is_(True),
             )
@@ -64,10 +68,10 @@ class LongTermMemoryService:
 
     async def list(
         self, user_id: UUID, project_id: UUID | None = None, *, all_projects: bool = False
-    ) -> list[MemoryFact]:
+    ) -> builtins.list[MemoryFact]:
         stmt = select(MemoryFact).where(MemoryFact.user_id == user_id, MemoryFact.active.is_(True))
         if not all_projects:
-            scope = [MemoryFact.project_id.is_(None)]
+            scope: builtins.list[ColumnElement[bool]] = [MemoryFact.project_id.is_(None)]
             if project_id:
                 scope.append(MemoryFact.project_id == project_id)
             stmt = stmt.where(or_(*scope))
@@ -79,7 +83,9 @@ class LongTermMemoryService:
             ).all()
         )
 
-    async def relevant(self, user_id: UUID, project_id: UUID | None, query: str) -> list[dict]:
+    async def relevant(
+        self, user_id: UUID, project_id: UUID | None, query: str
+    ) -> builtins.list[dict]:
         rows = await self.list(user_id, project_id)
         terms = set(re.findall(r"[\u4e00-\u9fff]{2}|[a-zA-Z0-9_]+", query.lower()))
 
@@ -91,7 +97,9 @@ class LongTermMemoryService:
         selected: list[dict] = []
         used = 0
         for row in ranked:
-            if score(row) == 0 and not any(x in row.content for x in ("我偏好", "回答时", "回复时")):
+            if score(row) == 0 and not any(
+                x in row.content for x in ("我偏好", "回答时", "回复时")
+            ):
                 continue
             cost = count_tokens(row.content) + 20
             if used + cost > get_settings().memory_facts_tokens:
@@ -101,7 +109,9 @@ class LongTermMemoryService:
                     "id": str(row.id),
                     "content": row.content,
                     "scope": "project" if row.project_id else "user",
-                    "source_message_id": str(row.source_message_id) if row.source_message_id else None,
+                    "source_message_id": str(row.source_message_id)
+                    if row.source_message_id
+                    else None,
                 }
             )
             used += cost

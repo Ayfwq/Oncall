@@ -26,7 +26,7 @@ DEFAULT_DATASET = ROOT / "evaluation" / "datasets" / "knowledge.jsonl"
 
 
 def pipeline_hash() -> str:
-    paths = []
+    paths: list[Path] = []
     for folder in ("agent", "mcp", "rag", "evaluation"):
         paths.extend((ROOT / "backend/src/oncall" / folder).rglob("*.py"))
     paths.extend(

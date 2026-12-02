@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+from typing import Any
 from uuid import UUID
 
 import httpx
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from oncall.bootstrap.config import get_settings
 from oncall.domain.schemas import ToolResult
@@ -19,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 def rrf(lists: list[list[dict]], k: int = 60) -> list[dict]:
-    merged = {}
+    merged: dict[str, dict[str, Any]] = {}
     for hits in lists:
         for rank, item in enumerate(hits, 1):
             key = item["id"]
@@ -102,7 +105,7 @@ class KnowledgeRetriever:
         if not seed_rows:
             return items
 
-        conditions = [KnowledgeChunk.id.in_(primary_ids)]
+        conditions: list[ColumnElement[bool]] = [KnowledgeChunk.id.in_(primary_ids)]
         for row in seed_rows:
             conditions.append(
                 and_(
@@ -176,16 +179,28 @@ class KnowledgeRetriever:
                     error_code="EMBEDDING_UNAVAILABLE",
                     data={"error": redact_text(str(exc))},
                 )
-            dense, bm25 = await __import__("asyncio").gather(
-                self.index.dense_search(vector, 20), self.index.bm25_search(query, 20)
+            channels = await asyncio.gather(
+                self.index.dense_search(vector, 20),
+                self.index.bm25_search(query, 20),
+                return_exceptions=True,
             )
-            candidates = rrf([dense, bm25])[:30]
+            for channel in channels:
+                if isinstance(channel, BaseException) and not isinstance(channel, Exception):
+                    raise channel
+            available = [channel for channel in channels if isinstance(channel, list)]
+            if not available:
+                return ToolResult(
+                    ok=False, summary="知识库两路召回均不可用", error_code="RAG_UNAVAILABLE"
+                )
+            degraded = len(available) < len(channels)
+            suffix = "（仅一路召回可用）" if degraded else ""
+            candidates = rrf(available)[:30]
             # An empty knowledge base is a valid state during onboarding.  Do
             # not send an empty documents array to the remote reranker (some
             # providers reject it with HTTP 400); return an auditable empty hit
             # set and let the Agent continue with monitoring evidence.
             if not candidates:
-                return ToolResult(ok=True, summary="知识库暂无相关内容", data=[])
+                return ToolResult(ok=True, summary="知识库暂无相关内容" + suffix, data=[])
             try:
                 items = await self.reranker.rerank(query, candidates, top_k=top_k)
             except Exception:
@@ -200,7 +215,7 @@ class KnowledgeRetriever:
                 items = await self._expand_context_safe(items)
                 return ToolResult(
                     ok=True,
-                    summary=f"知识库命中 {len(items)} 条（未完成重排，已使用混合检索结果）",
+                    summary=f"知识库命中 {len(items)} 条（未完成重排，已使用召回结果）" + suffix,
                     data=items,
                 )
             if not items:
@@ -209,7 +224,7 @@ class KnowledgeRetriever:
                     for item in candidates[:top_k]
                 ]
             items = await self._expand_context_safe(items)
-            return ToolResult(ok=True, summary=f"知识库命中 {len(items)} 条", data=items)
+            return ToolResult(ok=True, summary=f"知识库命中 {len(items)} 条" + suffix, data=items)
         except Exception as e:
             return ToolResult(
                 ok=False,

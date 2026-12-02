@@ -28,18 +28,24 @@ async def execute_external(name: str, args: dict) -> ToolResult:
         user = await ensure_local_user(db)
         conversation = await db.get(Conversation, settings.mcp_conversation_id)
         if not conversation or conversation.user_id != user.id or conversation.archived:
-            return ToolResult(ok=False, summary="MCP 绑定会话不可用", error_code="MCP_SCOPE_INVALID")
+            return ToolResult(
+                ok=False, summary="MCP 绑定会话不可用", error_code="MCP_SCOPE_INVALID"
+            )
         project_id = conversation.project_id
         incident_id = conversation.incident_id
         if incident_id:
             incident = await db.get(Incident, incident_id)
             if not incident or (project_id and incident.project_id != project_id):
-                return ToolResult(ok=False, summary="MCP 绑定事件不可用", error_code="MCP_SCOPE_INVALID")
+                return ToolResult(
+                    ok=False, summary="MCP 绑定事件不可用", error_code="MCP_SCOPE_INVALID"
+                )
             project_id = incident.project_id
         if project_id:
             project = await db.get(Project, project_id)
             if not project or project.user_id != user.id:
-                return ToolResult(ok=False, summary="MCP 绑定项目不可用", error_code="MCP_SCOPE_INVALID")
+                return ToolResult(
+                    ok=False, summary="MCP 绑定项目不可用", error_code="MCP_SCOPE_INVALID"
+                )
         run = AgentRun(
             conversation_id=conversation.id,
             incident_id=incident_id,
@@ -59,10 +65,10 @@ async def execute_external(name: str, args: dict) -> ToolResult:
             await db.rollback()
             logger.exception("external MCP execution failed")
             result = ToolResult(ok=False, summary="MCP 工具执行失败", error_code="MCP_ERROR")
-        run = await db.get(AgentRun, run_id)
-        if run:
-            run.status = "completed" if result.ok else "failed"
-            run.finished_at = datetime.now().astimezone()
+        persisted_run = await db.get(AgentRun, run_id)
+        if persisted_run:
+            persisted_run.status = "completed" if result.ok else "failed"
+            persisted_run.finished_at = datetime.now().astimezone()
             await db.commit()
         return result
 
@@ -109,7 +115,9 @@ class MCPHttpEndpoint:
             )(scope, receive, send)
             return
         if self.manager is None:
-            await JSONResponse({"detail": "MCP is not ready"}, status_code=503)(scope, receive, send)
+            await JSONResponse({"detail": "MCP is not ready"}, status_code=503)(
+                scope, receive, send
+            )
             return
         await self.manager.handle_request(scope, receive, send)
 

@@ -1,6 +1,6 @@
 """Dependency-free route contract test.
 
-We intentionally inspect the FastAPI module AST instead of importing the app here,
+We intentionally inspect the router-module AST instead of importing the app here,
 because the build sandbox does not contain asyncpg/LangGraph. Target-machine tests
 exercise the live HTTP endpoints through scripts/e2e_smoke.py.
 """
@@ -11,6 +11,8 @@ import ast
 from pathlib import Path
 
 EXPECTED = {
+    ("GET", "/api/projects/{pid}/incident-procedures"),
+    ("POST", "/api/projects/{pid}/incident-procedures/{procedure_id}/{action}"),
     ("GET", "/api/health"),
     ("GET", "/api/servers"),
     ("POST", "/api/servers"),
@@ -29,6 +31,7 @@ EXPECTED = {
     ("PATCH", "/api/conversations/{cid}"),
     ("DELETE", "/api/conversations/{cid}"),
     ("GET", "/api/conversations/{cid}/messages"),
+    ("GET", "/api/conversations/{cid}/runs/{run_id}"),
     ("GET", "/api/conversations/{cid}/context-usage"),
     ("POST", "/api/conversations/{cid}/compact"),
     ("POST", "/api/conversations/{cid}/messages:stream"),
@@ -78,19 +81,20 @@ EXPECTED = {
 
 
 def test_fastapi_route_surface_matches_release_contract():
-    path = Path(__file__).parents[1] / "src/oncall/api/main.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    router_dir = Path(__file__).parents[1] / "src/oncall/api/routers"
     actual = set()
-    for node in tree.body:
-        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue
-        for dec in node.decorator_list:
-            if not isinstance(dec, ast.Call) or not isinstance(dec.func, ast.Attribute):
+    for path in router_dir.glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 continue
-            if not isinstance(dec.func.value, ast.Name) or dec.func.value.id != "app":
-                continue
-            if dec.func.attr.lower() not in {"get", "post", "put", "patch", "delete"}:
-                continue
-            if dec.args and isinstance(dec.args[0], ast.Constant):
-                actual.add((dec.func.attr.upper(), dec.args[0].value))
+            for dec in node.decorator_list:
+                if not isinstance(dec, ast.Call) or not isinstance(dec.func, ast.Attribute):
+                    continue
+                if not isinstance(dec.func.value, ast.Name) or dec.func.value.id != "router":
+                    continue
+                if dec.func.attr.lower() not in {"get", "post", "put", "patch", "delete"}:
+                    continue
+                if dec.args and isinstance(dec.args[0], ast.Constant):
+                    actual.add((dec.func.attr.upper(), dec.args[0].value))
     assert actual == EXPECTED

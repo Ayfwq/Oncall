@@ -37,11 +37,14 @@ export async function streamChat(
   content: string,
   onEvent: StreamEventHandler,
   incidentId?: string | null,
+  generation?: number,
 ): Promise<void> {
   const r = await fetchService(`/api/conversations/${id}/messages:stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content, incident_id: incidentId || null }),
+    body: JSON.stringify({
+      content, incident_id: incidentId || null, request_id: globalThis.crypto?.randomUUID?.(), generation,
+    }),
   })
   if (!r.ok) throw new ApiError(r.status, await r.text())
   const reader = r.body!.getReader()

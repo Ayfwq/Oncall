@@ -103,3 +103,28 @@ def test_manual_compose_scope_does_not_call_port_discovery(monkeypatch):
 
     assert result["ok"] is True
     assert result["containers"] == ["tradingagents-worker-1"]
+
+
+def test_incident_log_window_and_request_correlation(monkeypatch):
+    rows = _containers()
+    rows[0]._lines = [
+        '2026-09-18T10:00:00Z {"event":"request","request_id":"r1","elapsed_ms":2100}',
+        '2026-09-18T10:00:01Z {"event":"slow_sql","request_id":"r1","duration_ms":1800,"query_id":"q1"}',
+        '2026-09-18T10:00:02Z {"event":"slow_sql","request_id":"r10","duration_ms":1801}',
+        "2026-09-18T10:00:03Z LOG:  duration: 450.3 ms  statement: SELECT confidential",
+        '2026-09-18T10:01:00Z {"event":"slow_sql","request_id":"r1","duration_ms":1810}',
+    ]
+    monkeypatch.setattr(collector, "_docker_client", lambda: FakeDocker(rows))
+    scope = dict(
+        compose_project="tradingagents",
+        services=["tradingagents"],
+        start="2026-09-18T10:00:00Z",
+        end="2026-09-18T10:01:00Z",
+    )
+    logs = collector._logs_sync(collector.LogQuery(**scope, request_id="r1"))
+    assert len(logs["lines"]) == 2
+    matched = collector._logs_sync(collector.SlowLogQuery(**scope, request_id="r1"))
+    assert [item["duration_ms"] for item in matched["lines"]] == [1800]
+    all_sql = collector._logs_sync(collector.SlowLogQuery(**scope))
+    assert [item["duration_ms"] for item in all_sql["lines"]] == [1800, 1801, 450.3]
+    assert "confidential" not in str(all_sql)

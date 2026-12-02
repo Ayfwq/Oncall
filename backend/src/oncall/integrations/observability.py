@@ -126,6 +126,10 @@ class RemoteObservabilityIntegration:
         limit: int = 200,
         services: list[str] | None = None,
         group_by_signature: bool = True,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        request_id: str | None = None,
     ) -> ToolResult:
         if not self.logs:
             return ToolResult(ok=False, summary="项目没有日志源", error_code="LOG_SOURCE_REQUIRED")
@@ -142,11 +146,22 @@ class RemoteObservabilityIntegration:
                 "compose_project": cfg.get("compose_project"),
                 "services": services or configured,
                 "query": query,
+                "start": start,
+                "end": end,
+                "request_id": request_id,
                 "level": level,
                 "since_minutes": since_minutes,
                 "limit": limit,
             },
         )
+        if request_id and result.get("request_id_filter") != request_id:
+            return ToolResult(
+                ok=False, summary="采集器未确认请求 ID 过滤", error_code="LOG_FILTER_UNAVAILABLE"
+            )
+        if start and result.get("window") != {"start": start, "end": end}:
+            return ToolResult(
+                ok=False, summary="采集器未确认指定时窗", error_code="LOG_WINDOW_UNAVAILABLE"
+            )
         lines = result.get("lines", [])
         signatures = []
         if group_by_signature:
@@ -172,14 +187,47 @@ class RemoteObservabilityIntegration:
         data = {
             "lines": lines,
             "signatures": signatures,
+            "window": result.get("window"),
             "containers": result.get("containers", []),
         }
         return ToolResult(
             ok=bool(result.get("ok")),
             summary=f"从 {len(result.get('containers', []))} 个容器命中 {len(lines)} 行日志",
             data=data,
-            truncated=len(lines) >= limit,
+            truncated=result.get("truncated", len(lines) >= limit),
             error_code=None if result.get("ok") else "LOG_UNAVAILABLE",
+        )
+
+    async def search_slow_sql_logs(self, args: dict) -> ToolResult:
+        if not self.logs:
+            return ToolResult(ok=False, summary="项目没有日志源", error_code="LOG_SOURCE_REQUIRED")
+        source = next((src for src in self.logs if src.parser_config.get("slow_sql")), self.logs[0])
+        cfg = source.parser_config
+        result = await self._post(
+            "/v1/logs/slow-sql",
+            {
+                "target_urls": cfg.get("target_urls", []),
+                "compose_project": cfg.get("compose_project"),
+                "services": cfg.get("services", []),
+                **args,
+            },
+        )
+        if not result.get("ok"):
+            return ToolResult(ok=False, summary="慢 SQL 日志源不可用", error_code="LOG_UNAVAILABLE")
+        if result.get("window") != {"start": args["start"], "end": args["end"]}:
+            return ToolResult(
+                ok=False, summary="采集器未确认慢 SQL 查询时窗", error_code="LOG_WINDOW_UNAVAILABLE"
+            )
+        if args.get("request_id") and result.get("request_id_filter") != args["request_id"]:
+            return ToolResult(
+                ok=False, summary="采集器未确认请求 ID 过滤", error_code="LOG_FILTER_UNAVAILABLE"
+            )
+        rows = result["lines"]
+        return ToolResult(
+            ok=True,
+            summary=f"已扫描日志中命中 {len(rows)} 条慢 SQL 事件",
+            data={"records": rows, "window": result["window"], "source": "collector_logs"},
+            truncated=result["truncated"],
         )
 
     async def query_database(

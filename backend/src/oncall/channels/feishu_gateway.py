@@ -106,7 +106,7 @@ class FeishuGateway:
         latest = await db.scalar(
             select(Message)
             .where(Message.conversation_id == conv.id)
-            .order_by(Message.created_at.desc(), Message.id.desc())
+            .order_by(Message.sequence.desc())
             .limit(1)
         )
         if latest:
@@ -114,6 +114,7 @@ class FeishuGateway:
                 ConversationSummary(
                     conversation_id=conv.id,
                     through_message_id=latest.id,
+                    through_seq=latest.sequence,
                     summary="",
                     token_estimate=0,
                 )
@@ -158,6 +159,15 @@ class FeishuGateway:
                 else:
                     conv = await self._conversation_for_message(db, msg)
                     incident_id = await self._incident_for_message(db, msg, conv.user_id)
+                    if incident_id:
+                        incident_window = await db.scalar(
+                            select(Conversation).where(
+                                Conversation.incident_id == incident_id,
+                                Conversation.user_id == conv.user_id,
+                            )
+                        )
+                        if incident_window:
+                            conv = incident_window
                     state = await AgentService(db, self.checkpointer).run(
                         conv.id, msg.text, channel="feishu", incident_id_override=incident_id
                     )

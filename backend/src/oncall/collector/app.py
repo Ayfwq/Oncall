@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import os
 import re
 import time
+from collections.abc import Sequence
+from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
 
 import asyncpg
 import docker
 from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
+from oncall.domain.query_window import parse_window
 from oncall.security.redact import redact_text
 
 app = FastAPI(title="PulseOps Collector", docs_url=None, redoc_url=None)
@@ -36,8 +41,52 @@ class LogQuery(DiscoverRequest):
     services: list[str] = Field(default_factory=list, max_length=50)
     query: str = ""
     level: str | None = None
+    start: str | None = None
+    end: str | None = None
+    request_id: str | None = None
+
+    @model_validator(mode="after")
+    def validate_window(self):
+        if self.start is not None or self.end is not None:
+            parse_window(self.start, self.end, days=1)
+        return self
+
     since_minutes: int = Field(default=10, ge=1, le=1440)
     limit: int = Field(default=200, ge=1, le=1000)
+
+
+class SlowLogQuery(LogQuery):
+    start: str
+    end: str
+    min_duration_ms: int = Field(default=0, ge=0, le=86400000)
+
+
+def _slow_event(message: str, fields: dict, minimum: int) -> dict | None:
+    if fields.get("event") == "slow_sql":
+        duration = fields.get("duration_ms")
+    else:
+        match = re.search(
+            r"\bduration:\s*([0-9]+(?:\.[0-9]+)?)\s*ms\s+(?:statement:|execute\s+[^:]+:)", message
+        )
+        if not match:
+            return None
+        duration = match[1]
+    if not isinstance(duration, int | float | str) or isinstance(duration, bool):
+        return None
+    try:
+        ms = float(duration)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if isinstance(duration, bool) or not math.isfinite(ms) or ms < minimum:
+        return None
+    event: dict[str, float | bool | str] = {"duration_ms": ms}
+    if fields.get("event") == "slow_sql" and fields.get("synchronous") is True:
+        event["synchronous"] = True
+    for key in ("request_id", "trace_id", "query_id"):
+        value = fields.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[\w.:-]{1,128}", value):
+            event[key] = value
+    return event
 
 
 class DatabaseRequest(BaseModel):
@@ -166,29 +215,70 @@ def _logs_sync(req: LogQuery) -> dict:
             selected.append(c)
         lines: list[dict] = []
         since = int(time.time()) - req.since_minutes * 60
+        bounds = parse_window(req.start, req.end, days=1) if req.start else None
+        time_args = {"since": since}
+        if bounds:
+            time_args = {
+                "since": math.floor(bounds[0].timestamp()),
+                "until": math.ceil(bounds[1].timestamp()),
+            }
+        scan_limit = min(5000, max(500, req.limit * 5))
+        capped = False
         needle = req.query.lower().strip()
         level = (req.level or "").upper().strip()
         for c in selected:
-            raw = c.logs(stdout=True, stderr=True, timestamps=True, since=since, tail=req.limit)
-            for value in raw.decode("utf-8", errors="replace").splitlines():
+            raw = c.logs(stdout=True, stderr=True, timestamps=True, tail=scan_limit, **time_args)
+            entries = raw.decode("utf-8", errors="replace").splitlines()
+            capped |= len(entries) >= scan_limit
+            for value in entries:
+                stamp, _, message = value.partition(" ")
+                if bounds:
+                    try:
+                        observed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                        if not bounds[0] <= observed < bounds[1]:
+                            continue
+                    except (TypeError, ValueError):
+                        capped = True
+                        continue
+                fields = {}
+                if message.startswith("{") and (req.request_id or isinstance(req, SlowLogQuery)):
+                    try:
+                        decoded = json.loads(message)
+                        if isinstance(decoded, dict):
+                            fields = decoded
+                    except ValueError:
+                        pass
+                if req.request_id and fields.get("request_id") != req.request_id:
+                    continue
+                if isinstance(req, SlowLogQuery):
+                    event = _slow_event(message, fields, req.min_duration_ms)
+                    if event is not None:
+                        lines.append({"container": c.name, "timestamp": stamp, **event})
+                    continue
                 clean = redact_text(value)[:4000]
                 if needle and needle not in clean.lower():
                     continue
                 if level and level not in clean.upper():
                     continue
                 lines.append({"container": c.name, "line": clean})
+        capped |= len(lines) > req.limit
         lines = lines[-req.limit :]
-        errors = sum(1 for x in lines if re.search(r"\b(ERROR|FATAL|PANIC)\b", x["line"], re.I))
+        errors = sum(
+            1 for x in lines if re.search(r"\b(ERROR|FATAL|PANIC)\b", x.get("line", ""), re.I)
+        )
         exceptions = sum(
             1
             for x in lines
-            if "Traceback (most recent call last)" in x["line"]
-            or re.search(r"\w+(Error|Exception):", x["line"])
+            if "Traceback (most recent call last)" in x.get("line", "")
+            or re.search(r"\w+(Error|Exception):", x.get("line", ""))
         )
         return {
             "ok": bool(selected),
             "containers": [c.name for c in selected],
             "lines": lines,
+            "truncated": capped,
+            "request_id_filter": req.request_id,
+            "window": {"start": req.start, "end": req.end} if bounds else None,
             "error_count": errors,
             "exception_count": exceptions,
             "error": None
@@ -305,7 +395,14 @@ async def logs(req: LogQuery):
         return {"ok": False, "lines": [], "error": redact_text(str(exc))}
 
 
-async def _database(dsn: str, checks: list[str] | None = None, slow_query_limit: int = 10) -> dict:
+@app.post("/v1/logs/slow-sql", dependencies=[Depends(_auth)])
+async def slow_sql_logs(req: SlowLogQuery):
+    return await asyncio.to_thread(_logs_sync, req)
+
+
+async def _database(
+    dsn: str, checks: Sequence[str] | None = None, slow_query_limit: int = 10
+) -> dict:
     conn = await asyncpg.connect(dsn=dsn, timeout=6, statement_cache_size=0)
     try:
         requested = set(

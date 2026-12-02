@@ -1,0 +1,349 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Oncall user preference profile (v1 read compatibility, v2 current)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "user_id",
+    "revision",
+    "updated_at",
+    "preferences"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "enum": [
+        1,
+        2
+      ]
+    },
+    "user_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "preferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "report_language": {
+          "$ref": "#/$defs/language"
+        },
+        "chat_language": {
+          "$ref": "#/$defs/language"
+        },
+        "report_order": {
+          "$ref": "#/$defs/order"
+        },
+        "detail_level": {
+          "$ref": "#/$defs/detail"
+        },
+        "example_language": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source_message_id",
+            "source_order"
+          ],
+          "properties": {
+            "value": {
+              "enum": [
+                "python",
+                "java",
+                "typescript",
+                "javascript",
+                "go",
+                "rust",
+                "sql",
+                "bash",
+                null
+              ]
+            },
+            "source_message_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_order": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "python_type_hints": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source_message_id",
+            "source_order"
+          ],
+          "properties": {
+            "value": {
+              "enum": [
+                "prefer",
+                "omit_when_optional",
+                null
+              ]
+            },
+            "source_message_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_order": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "python_string_format": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source_message_id",
+            "source_order"
+          ],
+          "properties": {
+            "value": {
+              "enum": [
+                "f_string",
+                "format_method",
+                null
+              ]
+            },
+            "source_message_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_order": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "code_example_style": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source_message_id",
+            "source_order"
+          ],
+          "properties": {
+            "value": {
+              "enum": [
+                "minimal",
+                "runnable",
+                null
+              ]
+            },
+            "source_message_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_order": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "frequent_languages": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source_message_id",
+            "source_order"
+          ],
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 8,
+                  "uniqueItems": true,
+                  "items": {
+                    "enum": [
+                      "python",
+                      "java",
+                      "typescript",
+                      "javascript",
+                      "go",
+                      "rust",
+                      "sql",
+                      "bash"
+                    ]
+                  }
+                }
+              ]
+            },
+            "source_message_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_order": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "extensions": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {
+        "pattern": "^library\\.[a-z][a-z0-9_]{0,31}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "value",
+          "source_message_id",
+          "source_order"
+        ],
+        "properties": {
+          "value": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "source_message_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source_order": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "language": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "source_message_id",
+        "source_order"
+      ],
+      "properties": {
+        "value": {
+          "enum": [
+            "zh",
+            "en",
+            null
+          ]
+        },
+        "source_message_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_order": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "order": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "source_message_id",
+        "source_order"
+      ],
+      "properties": {
+        "value": {
+          "enum": [
+            "conclusion_first",
+            "evidence_first",
+            null
+          ]
+        },
+        "source_message_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_order": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "detail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "source_message_id",
+        "source_order"
+      ],
+      "properties": {
+        "value": {
+          "enum": [
+            "brief",
+            "standard",
+            "detailed",
+            null
+          ]
+        },
+        "source_message_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_order": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 1
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "extensions"
+          ]
+        },
+        "properties": {
+          "preferences": {
+            "propertyNames": {
+              "enum": [
+                "report_language",
+                "chat_language",
+                "report_order",
+                "detail_level"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

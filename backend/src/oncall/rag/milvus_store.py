@@ -8,9 +8,9 @@ from oncall.bootstrap.config import get_settings
 
 
 class MilvusKnowledgeIndex:
-    def __init__(self):
+    def __init__(self, collection: str = "oncall_knowledge"):
         self.settings = get_settings()
-        self.collection = "oncall_knowledge"
+        self.collection = collection
         self._client_conn: Any = None
         self._client_lock = threading.Lock()
         self._ensure_lock = threading.Lock()
@@ -121,7 +121,9 @@ class MilvusKnowledgeIndex:
         )
         return {str(row["version_id"]) for row in rows if row.get("version_id")}
 
-    async def dense_search(self, vector: list[float], limit: int = 20) -> list[dict]:
+    async def dense_search(
+        self, vector: list[float], limit: int = 20, *, project_scope: str | None = None
+    ) -> list[dict]:
         await self.ensure()
         res = await asyncio.to_thread(
             self._client().search,
@@ -129,7 +131,8 @@ class MilvusKnowledgeIndex:
             data=[vector],
             anns_field="dense",
             limit=limit,
-            filter="",
+            filter=f'project_scope == "{project_scope}"' if project_scope else "",
+            **({"consistency_level": "Strong"} if project_scope else {}),
             output_fields=[
                 "document_id",
                 "version_id",

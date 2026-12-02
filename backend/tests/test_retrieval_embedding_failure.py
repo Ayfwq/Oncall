@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -30,3 +31,20 @@ async def test_embedding_failure_reports_unavailable_without_keyword_fallback():
     assert not result.ok
     assert result.error_code == "EMBEDDING_UNAVAILABLE"
     assert "HTTP 402" in result.summary
+
+
+@pytest.mark.asyncio
+async def test_failed_keyword_index_keeps_available_document_citation():
+    retriever = KnowledgeRetriever.__new__(KnowledgeRetriever)
+    retriever.embedder = SimpleNamespace(embed=AsyncMock(return_value=[[1.0]]))
+    hit = {"id": "chunk", "document_id": "doc", "version_id": "v1"}
+    retriever.index = SimpleNamespace(
+        dense_search=AsyncMock(return_value=[hit]),
+        bm25_search=AsyncMock(side_effect=RuntimeError("offline")),
+    )
+    retriever.reranker = SimpleNamespace(rerank=AsyncMock(return_value=[hit]))
+    retriever.session = None
+    retriever.settings = SimpleNamespace(knowledge_context_radius=0)
+    result = await retriever.search("订单延迟排查")
+    assert result.ok and "仅一路" in result.summary
+    assert result.data[0]["version_id"] == "v1"

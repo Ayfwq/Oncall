@@ -1,4 +1,4 @@
-"""Token budgets for a 64K model context."""
+"""Token budgets for model context management."""
 
 from __future__ import annotations
 
@@ -27,7 +27,9 @@ def count_tokens(value: str) -> int:
     tokenizer_path = settings.memory_tokenizer_path
     if not tokenizer_path or not Path(tokenizer_path).is_file():
         if settings.model_name == "mimo-v2.6-flash":
-            tokenizer_path = Path(__file__).resolve().parents[1] / "tokenizers/mimo-v2.6-flash.json.gz"
+            tokenizer_path = (
+                Path(__file__).resolve().parents[1] / "tokenizers/mimo-v2.6-flash.json.gz"
+            )
     if tokenizer_path and Path(tokenizer_path).is_file():
         try:
             return len(_tokenizer(str(tokenizer_path)).encode(value).ids)
@@ -69,6 +71,33 @@ def take_recent_whole_turns(messages: list, budget: int) -> tuple[list, list]:
     recent.reverse()
     split = len(turns) - len(recent)
     return [m for turn in turns[:split] for m in turn], [m for turn in recent for m in turn]
+
+
+def split_incident_turns(messages: list, budget: int) -> tuple[list, list]:
+    """Keep the current turn and two complete turns, then extend the suffix within budget."""
+    turns: list[list] = []
+    current: list = []
+    for message in messages:
+        if message.role == "user" and current:
+            turns.append(current)
+            current = []
+        current.append(message)
+        if message.role == "assistant" and not (message.metadata_json or {}).get("tool_calls"):
+            turns.append(current)
+            current = []
+    active = current
+    cut = max(0, len(turns) - 2)
+    used = sum(message_tokens(m.role, m.content) for group in turns[cut:] for m in group)
+    used += sum(message_tokens(m.role, m.content) for m in active)
+    while cut:
+        size = sum(message_tokens(m.role, m.content) for m in turns[cut - 1])
+        if used + size > budget:
+            break
+        cut -= 1
+        used += size
+    return [m for group in turns[:cut] for m in group], [
+        m for group in turns[cut:] for m in group
+    ] + active
 
 
 def trim_to_tokens(value: str, budget: int) -> str:

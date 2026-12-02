@@ -61,6 +61,11 @@ class AgentDecision(BaseModel):
     tool_args: dict[str, Any] = Field(default_factory=dict)
     answer: str | None = None
     diagnosis: DiagnosisReport | None = None
+    # Optional audit attribution. The graph accepts it only when it matches a
+    # selected, published procedure version and a step using the requested tool.
+    procedure_id: UUID | None = None
+    procedure_version: int | None = Field(default=None, ge=1)
+    procedure_step_id: str | None = Field(default=None, min_length=1, max_length=40)
 
 
 class AgentRunRequest(BaseModel):

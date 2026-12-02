@@ -6,7 +6,7 @@ import { ElMessage } from 'element-plus'
 import { api, streamChat } from '../api'
 import { useRoute } from 'vue-router'
 import { formatBeijingTime } from '../formatTime'
-import type { ChatMessage, Conversation, KnowledgeCitation, KnowledgeCitationDetail, ProjectSummary } from '../types'
+import type { ChatMessage, Conversation, IncidentDetail, KnowledgeCitation, KnowledgeCitationDetail, ProjectSummary } from '../types'
 import WelcomePanel from '../components/WelcomePanel.vue'
 
 const route = useRoute()
@@ -28,6 +28,23 @@ async function choosePrompt(text: string) {
 const messagesEl = ref<HTMLElement | null>(null)
 const expandedCitation = ref<string | null>(null)
 const incidentFocus = ref<string | null>(String(route.query.incident || '') || null)
+const windowIncident = ref<IncidentDetail | null>(null)
+const closingIncident = ref(false)
+
+async function closeWindowIncident() {
+  const incident = windowIncident.value
+  if (!incident || incident.resolved_at || busy.value || closingIncident.value) return
+  closingIncident.value = true
+  try {
+    await api(`/incidents/${incident.id}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ generation: incident.generation, request_id: globalThis.crypto?.randomUUID?.() }),
+    })
+    if (windowIncident.value?.id === incident.id) await open(active.value)
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '结案失败')
+  } finally { closingIncident.value = false }
+}
 const citationDetails = ref<Record<string, KnowledgeCitationDetail>>({})
 const citationLoading = ref<Record<string, boolean>>({})
 const citationErrors = ref<Record<string, string>>({})
@@ -168,8 +185,15 @@ async function create() {
 async function open(id: string, clearFocus = false) {
   if (clearFocus) incidentFocus.value = null
   active.value = id; expandedCitation.value = null; contextUsage.value = null; compacting.value = false
+  windowIncident.value = null
   void refreshContextUsage(id)
-  messages.value = await api<ChatMessage[]>(`/conversations/${id}/messages`); mobileListOpen.value = false
+  const incidentId = convs.value.find(conversation => conversation.id === id)?.incident_id
+  const [rows, incident] = await Promise.all([
+    api<ChatMessage[]>(`/conversations/${id}/messages`),
+    incidentId ? api<IncidentDetail>(`/incidents/${incidentId}`).catch(() => null) : null,
+  ])
+  if (active.value !== id) return
+  messages.value = rows; windowIncident.value = incident; mobileListOpen.value = false
   await nextTick(); scrollToBottom()
 }
 async function rename() {
@@ -202,7 +226,7 @@ function onCmd(cmd: string) { if (cmd === 'rename') rename(); else if (cmd === '
 
 async function send() {
   const text = input.value.trim()
-  if (!text || busy.value) return
+  if (!text || busy.value || closingIncident.value || windowIncident.value?.resolved_at) return
   error.value = ''
   if (!active.value) {
     try {
@@ -213,6 +237,9 @@ async function send() {
     }
   }
   if (!active.value) return
+  const windowId = active.value
+  const incidentId = activeConversation.value?.incident_id || incidentFocus.value
+  const generation = windowIncident.value?.generation
   input.value = ''
   messages.value.push({ role: 'user', content: text })
   const streamingMsg: ChatMessage = { role: 'assistant', content: '' }
@@ -220,8 +247,11 @@ async function send() {
   busy.value = true; statusLine.value = '正在分析…'
   await nextTick(); scrollToBottom()
   try {
-    await streamChat(active.value, text, (e) => {
-      if (e.type === 'token') streamingMsg.content += e.data.content
+    await streamChat(windowId, text, (e) => {
+      if (active.value !== windowId) return
+      if (e.type === 'status' && (e.data.stage === 'queued' || e.data.stage === 'pending')) statusLine.value = '追问已排队…'
+      else if (e.type === 'status' && e.data.stage === 'running') statusLine.value = '正在处理追问…'
+      else if (e.type === 'token') streamingMsg.content += e.data.content
       else if (e.type === 'tool_started') statusLine.value = '正在调用只读工具 ' + e.data.tool_name + ' …'
       else if (e.type === 'tool_finished') statusLine.value = (e.data.ok ? '✓ ' : '✗ ') + e.data.tool_name + (e.data.ok ? '' : ' · ' + (e.data.error || '失败'))
       else if (e.type === 'intent_routed') { const label = ({ casual_chat: '普通聊天', ops_qa: '运维问答', project_query: '项目实时查询', incident_followup: '告警追问', incident_investigation: '告警调查', clarification: '需要补充上下文' } as Record<string, string>)[e.data.intent]; statusLine.value = '已识别为 ' + (label || e.data.intent) }
@@ -230,14 +260,14 @@ async function send() {
       else if (e.type === 'rag_retrieved') statusLine.value = '已检索知识库 ' + e.data.count + ' 条，正在生成…'
       else if (e.type === 'diagnosis_ready') statusLine.value = '诊断完成 · 置信度 ' + Math.round((e.data.confidence || 0) * 100) + '%'
       else if (e.type === 'final') streamingMsg.content = e.data.content
-      else if (e.type === 'error') streamingMsg.content = '错误：' + e.data.message
+      else if (e.type === 'error') error.value = e.data.message
       queueScroll()
-    }, incidentFocus.value)
+    }, incidentId, generation)
     await load()
     // The streaming placeholder is local-only and does not contain the
     // persisted citation metadata. Reload the active conversation so the
     // knowledge-base source panel appears immediately after completion.
-    if (active.value) await open(active.value)
+    if (active.value === windowId) await open(windowId)
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     if (!streamingMsg.content) streamingMsg.content = '错误：' + msg
@@ -429,7 +459,8 @@ onUnmounted(() => { document.removeEventListener('pointerdown', closeContextMenu
 
       <div class="composer">
         <div class="composer-label"><span><i></i> 和巡脉一起探索</span><span>Enter 发送 <kbd>↵</kbd></span></div>
-        <div class="composer-inner">
+        <p v-if="windowIncident?.resolved_at" class="composer-hint">这次告警已结案，历史对话可继续查看。</p>
+        <div v-else class="composer-inner">
           <textarea ref="composerEl" v-model="input" aria-label="运维问题" placeholder="描述你遇到的问题，剩下的我们一起解决…" @input="autoresize" @keydown.enter.exact.prevent="onEnterKey" @keydown.ctrl.enter.prevent="onEnterKey"></textarea>
           <div class="context-control">
             <button class="context-circle" type="button" :title="contextTitle" :aria-label="contextTitle + '；压缩上文'" :aria-expanded="contextMenuOpen" @click="contextMenuOpen = !contextMenuOpen">
@@ -441,7 +472,8 @@ onUnmounted(() => { document.removeEventListener('pointerdown', closeContextMenu
               </button>
             </div>
           </div>
-          <button class="send-btn" :disabled="busy || !input.trim()" @click="send" title="发送" aria-label="发送消息">
+          <el-button v-if="windowIncident" type="success" text :disabled="busy || !windowIncident.diagnosis" :loading="closingIncident" @click="closeWindowIncident">问题已修复</el-button>
+          <button class="send-btn" :disabled="busy || closingIncident || !input.trim()" @click="send" title="发送" aria-label="发送消息">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
           </button>
         </div>

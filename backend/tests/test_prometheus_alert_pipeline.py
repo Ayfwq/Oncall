@@ -108,9 +108,7 @@ async def test_prometheus_provisioning_files_match_prometheus_mount_paths(tmp_pa
         prometheus_scrape_token="",
         prometheus_proxy_application_scrapes=True,
     )
-    monkeypatch.setattr(
-        "oncall.integrations.prometheus_api.get_settings", lambda: settings
-    )
+    monkeypatch.setattr("oncall.integrations.prometheus_api.get_settings", lambda: settings)
     monkeypatch.setattr(
         "oncall.integrations.prometheus_api.httpx.AsyncClient",
         lambda **_kwargs: NoopHttpClient(),
@@ -121,15 +119,11 @@ async def test_prometheus_provisioning_files_match_prometheus_mount_paths(tmp_pa
     targets_file = tmp_path / "prometheus" / "targets" / "oncall.json"
     rules_file = tmp_path / "prometheus" / "rules" / "oncall.yml"
     repository_root = Path(__file__).resolve().parents[2]
-    prometheus_config = (
-        repository_root / "deploy" / "prometheus" / "prometheus.yml"
-    ).read_text(encoding="utf-8")
-    local_compose = (repository_root / "compose.local.monitoring.yaml").read_text(
+    prometheus_config = (repository_root / "deploy" / "prometheus" / "prometheus.yml").read_text(
         encoding="utf-8"
     )
-    server_compose = (repository_root / "compose.server.yaml").read_text(
-        encoding="utf-8"
-    )
+    local_compose = (repository_root / "compose.local.monitoring.yaml").read_text(encoding="utf-8")
+    server_compose = (repository_root / "compose.server.yaml").read_text(encoding="utf-8")
     assert result == {"projects": 0, "targets": 0, "rules": 0}
     assert json.loads(targets_file.read_text(encoding="utf-8")) == []
     assert rules_file.is_file()

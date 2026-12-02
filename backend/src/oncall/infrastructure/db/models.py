@@ -234,9 +234,10 @@ class Incident(Base):
     first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # One Incident owns one conversation across a firing/recovery cycle. A
-    # later firing within the reopen window increments the occurrence count
-    # and starts a new reminder generation without creating another Incident.
+    signal_recovered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Legacy counters remain for existing incidents and scheduled reminders.
     occurrence_count: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     escalation_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     last_investigated_at: Mapped[datetime | None] = mapped_column(
@@ -253,6 +254,40 @@ class Incident(Base):
                 "resolved_at IS NULL AND status IN ('open', 'investigating', 'diagnosed')"
             ),
         ),
+    )
+
+
+class IncidentProcedure(Base):
+    __tablename__ = "incident_procedures"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uid)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    signature: Mapped[str] = mapped_column(String(64))
+    body: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    sources: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default="draft")
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    review_note: Mapped[str] = mapped_column(Text, default="")
+    related_procedure_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("incident_procedures.id", ondelete="SET NULL"), nullable=True
+    )
+    __table_args__ = (
+        Index("uq_incident_procedure_signature", "project_id", "signature", unique=True),
+    )
+
+
+class IncidentProcedureRevision(Base):
+    __tablename__ = "incident_procedure_revisions"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uid)
+    procedure_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("incident_procedures.id", ondelete="CASCADE"), index=True
+    )
+    version: Mapped[int] = mapped_column(Integer)
+    body: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    sources: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default="draft")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    __table_args__ = (
+        UniqueConstraint("procedure_id", "version", name="uq_procedure_revision_version"),
     )
 
 
@@ -285,6 +320,10 @@ class Conversation(Base):
     type: Mapped[str] = mapped_column(String(30), default="chat")
     title: Mapped[str] = mapped_column(String(240), default="新会话")
     archived: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Monotonic, per-window message boundary used by summaries and incident
+    # review jobs. Timestamps are not a safe cursor when concurrent writes can
+    # share the same database precision.
+    last_message_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now, onupdate=now, index=True
@@ -302,7 +341,11 @@ class Message(Base):
     channel: Mapped[str] = mapped_column(String(30), default="web")
     status: Mapped[str] = mapped_column(String(30), default="completed")
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "sequence", name="uq_message_conversation_sequence"),
+    )
 
 
 class ConversationSummary(Base):
@@ -314,6 +357,7 @@ class ConversationSummary(Base):
     through_message_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("messages.id", ondelete="SET NULL"), nullable=True
     )
+    through_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
     summary: Mapped[str] = mapped_column(Text)
     token_estimate: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -383,6 +427,11 @@ class ToolRun(Base):
     result_size: Mapped[int] = mapped_column(Integer, default=0)
     truncated: Mapped[bool] = mapped_column(Boolean, default=False)
     error_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    procedure_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("incident_procedures.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    procedure_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    procedure_step_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

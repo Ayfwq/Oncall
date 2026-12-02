@@ -1,6 +1,6 @@
 # MCP 工具接入
 
-PulseOps 的 8 个只读工具统一通过官方 Python MCP SDK 提供。目标服务器仍使用现有 Collector；Prometheus 与应用指标采集方式不变。
+PulseOps 的 9 个只读工具统一通过官方 Python MCP SDK 提供。目标服务器仍使用现有 Collector；Prometheus 与应用指标采集方式不变。
 
 ## 内部调用
 
@@ -54,7 +54,8 @@ Authorization: Bearer <ONCALL_MCP_ACCESS_TOKEN>
 | `query_incident_context` | 绑定事件的 PostgreSQL 上下文 |
 | `query_current_metrics` | Prometheus 当前指标 |
 | `query_metric_history` | Prometheus 历史指标 |
-| `search_logs` | Collector 容器日志 |
+| `search_logs` | Collector 应用日志，可按绝对时窗及结构化 request_id 过滤 |
+| `search_slow_sql_logs` | Collector 慢 SQL 日志事件；与数据库累计统计分别查询 |
 | `query_database_health` | Collector PostgreSQL 诊断 |
 | `query_runtime_resources` | Collector 容器运行资源 |
 | `search_knowledge` | 当前工作区知识库 |
