@@ -52,6 +52,7 @@ const description = ref("");
 const metricsUrl = ref("");
 const databaseUrl = ref("");
 const composeProject = ref("");
+const composeServices = ref("");
 const creating = ref(false);
 const testing = ref(false);
 const loading = ref(false);
@@ -67,12 +68,16 @@ const testResultSummary = computed(() => {
   const passed = testResult.value.checks.filter((check) => check.ok).length;
   const failed = testResult.value.checks.length - passed;
   return testResult.value.ok
-    ? "全部连接通过"
+    ? testResult.value.coverage_complete
+      ? "连接通过，核心指标覆盖完整"
+      : `连接通过，仍缺少 ${testResult.value.missing_capabilities.length} 项监控能力`
     : `已通过 ${passed} 项，${failed} 项失败`;
 });
 const testResultHint = computed(() =>
   testResult.value?.ok
-    ? "所有监控数据入口均可用，可以创建项目。"
+    ? testResult.value.coverage_complete
+      ? "已确认主机、容器、HTTP、日志及已配置数据库指标来源。"
+      : "连接可以创建项目；请查看下方提示，缺失的指标不会产生数据或告警。"
     : "请优先处理红色项目，修复后重新测试全部连接。",
 );
 
@@ -113,14 +118,15 @@ const signature = computed(() =>
     metricsUrl.value.trim(),
     databaseUrl.value.trim(),
     composeProject.value.trim(),
+    composeServices.value.trim(),
   ].join("|"),
 );
 const canTest = computed(() =>
   Boolean(
     serverId.value &&
       metricsUrl.value.trim() &&
-      databaseUrl.value.trim() &&
-      composeProject.value.trim(),
+      composeProject.value.trim() &&
+      composeServices.value.split(/[\s,，]+/).filter(Boolean).length > 0,
   ),
 );
 const canCreate = computed(() =>
@@ -222,8 +228,9 @@ function projectPayload() {
     description: description.value.trim(),
     environment: "production",
     metrics_url: metricsUrl.value.trim(),
-    database_url: databaseUrl.value.trim(),
+    database_url: databaseUrl.value.trim() || null,
     compose_project: composeProject.value.trim() || null,
+    compose_services: [...new Set(composeServices.value.split(/[\s,，]+/).map((x) => x.trim()).filter(Boolean))],
     poll_interval: 30,
     enabled: false,
   };
@@ -450,7 +457,7 @@ async function removeProject(row: ProjectSummary) {
 async function testDraft() {
   if (!canTest.value) {
     show(
-      "请先选择服务器，并填写 /metrics、数据库连接串和 Compose 项目名",
+      "请先选择服务器，并填写 /metrics、Compose 项目名和服务名；PostgreSQL 连接可选",
       true,
     );
     return;
@@ -466,7 +473,9 @@ async function testDraft() {
     testedSignature.value = signature.value;
     show(
       result.ok
-        ? "服务器、应用、日志和数据库均已通过"
+        ? result.coverage_complete
+          ? "连接通过，核心监控指标覆盖完整"
+          : "连接通过，但有指标能力缺失；请查看测试结果提示"
         : "存在连接失败，请检查下方结果",
       !result.ok,
     );
@@ -513,7 +522,7 @@ onMounted(load);
         <h1>
           当前监控项目 <em>{{ rows.length }}</em> 个
         </h1>
-        <p>统一接入服务器、应用指标、Docker 日志和 PostgreSQL 诊断。</p>
+        <p>统一接入服务器、应用指标、Docker 日志和可选的 PostgreSQL 诊断；告警在 Oncall 网页查看与追问。</p>
       </div>
     </section>
 
@@ -1189,7 +1198,7 @@ onMounted(load);
               <b>填写 Python 项目信息</b
               ><small>{{
                 serverId
-                  ? "日志自动识别；数据库只需一个只读连接串"
+                  ? "填写应用指标地址和 Compose 服务名；PostgreSQL 为可选项"
                   : "连接服务器后即可填写"
               }}</small>
             </div>
@@ -1221,6 +1230,18 @@ onMounted(load);
                   placeholder="例如：tradingagents"
                 />
               </div>
+              <div class="endpoint-row compose-project-row">
+                <span class="endpoint-icon docker">SVC</span>
+                <div class="endpoint-label">
+                  <b>需要监控的 Compose 服务名 <em class="required-mark">*</em></b>
+                  ><small>填写 docker-compose.yml 中的 service 名，逗号分隔</small>
+                </div>
+                <el-input
+                  v-model="composeServices"
+                  size="large"
+                  placeholder="例如：web,worker,postgres,prometheus"
+                />
+              </div>
               <div class="endpoint-row">
                 <span class="endpoint-icon metrics">⌁</span>
                 <div class="endpoint-label">
@@ -1236,8 +1257,8 @@ onMounted(load);
               <div class="endpoint-row">
                 <span class="endpoint-icon database">DB</span>
                 <div class="endpoint-label">
-                  <b>PostgreSQL 只读连接串</b
-                  ><small>连接率、事务、锁等数字指标进入 Prometheus</small>
+                  <b>PostgreSQL 只读连接串（可选）</b
+                  ><small>配置后可采集连接率、事务和锁等待；不使用 PostgreSQL 可留空</small>
                 </div>
                 <el-input
                   v-model="databaseUrl"
@@ -1269,7 +1290,7 @@ onMounted(load);
             <span class="field-number">3</span>
             <div>
               <b>一次验证，完成创建</b
-              ><small>同时检查服务器、应用、Docker 日志和 PostgreSQL</small>
+              ><small>检查服务器、容器服务、HTTP 指标和日志；数据库按需配置</small>
             </div>
           </div>
           <div
@@ -1375,8 +1396,7 @@ onMounted(load);
           ><span
             ><b>Prometheus + Alertmanager 自动处理</b
             ><small
-              >Prometheus 判断数字指标，Alertmanager 合并去重后进入飞书告警和 AI
-              分析链路。</small
+              >Prometheus 判断数字指标，Alertmanager 合并去重后进入 Oncall 网页告警和异步诊断。</small
             ></span
           >
         </div>

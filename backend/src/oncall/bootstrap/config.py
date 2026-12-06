@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     prometheus_scrape_base_url: str = "http://127.0.0.1:9900"
     prometheus_scrape_token: str = ""
     prometheus_proxy_application_scrapes: bool = True
+    prometheus_proxy_server_scrapes: bool = False
     alertmanager_webhook_token: str = ""
     alertmanager_source_id: str = "default"
     langgraph_strict_msgpack: bool = True

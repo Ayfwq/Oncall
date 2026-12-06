@@ -29,6 +29,16 @@ services:
       - ./deploy/alertmanager/alertmanager.local.yml:/etc/alertmanager/alertmanager.yml:ro
       - oncall_local_alertmanager_data:/alertmanager
 
+  gpu-exporter:
+    image: utkuozdemir/nvidia_gpu_exporter:2.0.0
+    restart: unless-stopped
+    profiles: [gpu]
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: utility
+    gpus: all
+    ports:
+      - "127.0.0.1:19113:9835"
+
 volumes:
   oncall_local_prometheus_data:
   oncall_local_alertmanager_data:

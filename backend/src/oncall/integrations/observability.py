@@ -35,7 +35,17 @@ class RemoteObservabilityIntegration:
     async def _post(self, path: str, body: dict) -> dict:
         if not self.server or not self.server.collector_url:
             return {"ok": False, "error": "服务器未配置 PulseOps Collector"}
-        async with httpx.AsyncClient(timeout=6, trust_env=False) as client:
+        # Docker log queries scan a bounded byte window and can take longer than
+        # a small runtime snapshot. Give explicit log-window searches enough time
+        # to finish; keep routine scrape and runtime diagnostics short.
+        timeout = (
+            httpx.Timeout(60.0, connect=3.0)
+            if path.startswith("/v1/logs/") and body.get("start")
+            else httpx.Timeout(12.0, connect=3.0)
+        )
+        async with httpx.AsyncClient(
+            timeout=timeout, trust_env=False
+        ) as client:
             response = await client.post(
                 self.server.collector_url.rstrip("/") + path, headers=self._headers(), json=body
             )
@@ -113,7 +123,14 @@ class RemoteObservabilityIntegration:
 
     @staticmethod
     def _signature(message: str) -> str:
-        value = re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b", "<uuid>", message)
+        value = re.sub(
+            r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z| UTC)?\b",
+            "<timestamp>",
+            message,
+            flags=re.IGNORECASE,
+        )
+        value = re.sub(r"\[\d+\]", "[<pid>]", value)
+        value = re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b", "<uuid>", value)
         value = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "<ip>", value)
         value = re.sub(r"\b\d+\b", "<n>", value)
         return value[:300]
@@ -187,12 +204,19 @@ class RemoteObservabilityIntegration:
         data = {
             "lines": lines,
             "signatures": signatures,
+            "matched_count": int(result.get("matched_count", len(lines))),
             "window": result.get("window"),
             "containers": result.get("containers", []),
         }
+        matched_count = data["matched_count"]
+        match_summary = (
+            f"至少 {matched_count} 行日志"
+            if result.get("truncated")
+            else f"{matched_count} 行日志"
+        )
         return ToolResult(
             ok=bool(result.get("ok")),
-            summary=f"从 {len(result.get('containers', []))} 个容器命中 {len(lines)} 行日志",
+            summary=f"从 {len(result.get('containers', []))} 个容器命中 {match_summary}",
             data=data,
             truncated=result.get("truncated", len(lines) >= limit),
             error_code=None if result.get("ok") else "LOG_UNAVAILABLE",

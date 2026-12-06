@@ -6,13 +6,14 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from oncall.domain.schemas import ToolResult
-from oncall.mcp.backend import DiagnosticTools, ToolExecutionContext
-from oncall.mcp.server import create_tool_server
+from oncall.tools.context import ToolExecutionContext
+from oncall.tools.service import ToolService
+from oncall.tools.server import create_tool_server
 
 
 class MCPToolClient:
-    def __init__(self, session: AsyncSession, *, backend: DiagnosticTools | None = None):
-        self.backend = backend or DiagnosticTools(session)
+    def __init__(self, session: AsyncSession, *, backend: ToolService | None = None):
+        self.backend = backend or ToolService(session)
 
     async def list_tools(self) -> list[dict]:
         async def no_execution(name: str, args: dict) -> ToolResult:

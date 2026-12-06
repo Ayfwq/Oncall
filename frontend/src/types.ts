@@ -90,15 +90,27 @@ export interface ServerTestResult {
 
 export interface ProjectDraftTestResult {
   ok: boolean
+  coverage_complete: boolean
+  missing_capabilities: string[]
   checks: Array<{ key: 'server' | 'prometheus' | 'logs' | 'database'; ok: boolean; error: string | null }>
   capabilities: {
     host_metrics: boolean
+    host_disk: boolean
     gpu_metrics: boolean
+    container_metrics: boolean
+    container_cpu: boolean
+    container_memory: boolean
+    container_disk: boolean
+    container_status: boolean
     http_metrics: boolean
+    http_5xx: boolean
+    http_latency: boolean
     process_metrics: boolean
     docker_logs: boolean
     database_health: boolean
+    database_configured: boolean
     slow_sql: boolean
+    slow_sql_statistics: boolean
   }
   warnings: string[]
   signals: Record<string, number>

@@ -51,6 +51,10 @@ def test_first_version_rules_are_conservative_and_alertmanager_ready():
     assert "severity:" in rules
     assert 'container_label_com_docker_compose_project="tradingagents"' in rules
     assert 'container_label_com_docker_compose_service=~"api|worker"' in rules
+    assert "OncallContainerStopped_api" in rules
+    assert "absent(container_last_seen" in rules
+    assert "OncallContainerStopped_api" in rules
+    assert "absent(container_last_seen" in rules
 
 
 def test_container_rules_are_not_rendered_without_container_metrics_endpoint():
@@ -76,6 +80,73 @@ def test_database_dashboard_and_agent_share_canonical_promql():
     assert "oncall_postgres_long_transactions" in str(
         project_metric_promql("db.long_transactions", project_id)
     )
+
+
+def test_http_queries_support_common_instrumentation_families_and_route_labels():
+    project_id = uuid4()
+
+    request_rate = project_metric_promql("app.http.rps", project_id)
+    p95 = project_metric_promql("app.http.p95_ms", project_id)
+    route_rate = project_metric_promql(
+        "app.http.rps", project_id, route="/orders", route_label="handler"
+    )
+
+    assert "http_requests_total" in request_rate
+    assert "http_server_requests_seconds_count" in request_rate
+    assert "http_request_duration_seconds_bucket" in p95
+    assert "http_request_duration_highr_seconds_bucket" in p95
+    assert 'handler="/orders"' in route_rate
+
+
+def test_container_queries_are_scoped_to_the_bound_compose_project():
+    expression = project_metric_promql(
+        "container.cpu.percent", uuid4(), compose_project="tradingagents-wsl"
+    )
+
+    assert 'container_label_com_docker_compose_project="tradingagents-wsl"' in expression
+
+
+def test_container_memory_percentage_ignores_unlimited_zero_limits():
+    expression = project_metric_promql("container.memory.usage_percent", uuid4())
+
+    assert "container_spec_memory_limit_bytes" in expression
+    assert "> 0" in expression
+    assert "clamp_min" not in expression
+
+
+def test_container_disk_query_can_fallback_to_compose_container_names():
+    expression = project_metric_promql(
+        "container.disk.usage_bytes",
+        uuid4(),
+        compose_project="tradingagents-wsl",
+        compose_services=["api", "worker"],
+    )
+
+    assert 'name=~"^/?tradingagents-wsl[-_](?:api|worker)[-_][0-9]+$"' in expression
+
+
+def test_http_queries_support_common_instrumentation_families_and_route_labels():
+    project_id = uuid4()
+
+    request_rate = project_metric_promql("app.http.rps", project_id)
+    p95 = project_metric_promql("app.http.p95_ms", project_id)
+    route_rate = project_metric_promql(
+        "app.http.rps", project_id, route="/orders", route_label="handler"
+    )
+
+    assert "http_requests_total" in request_rate
+    assert "http_server_requests_seconds_count" in request_rate
+    assert "http_request_duration_seconds_bucket" in p95
+    assert "http_request_duration_highr_seconds_bucket" in p95
+    assert 'handler="/orders"' in route_rate
+
+
+def test_container_queries_are_scoped_to_the_bound_compose_project():
+    expression = project_metric_promql(
+        "container.cpu.percent", uuid4(), compose_project="tradingagents-wsl"
+    )
+
+    assert 'container_label_com_docker_compose_project="tradingagents-wsl"' in expression
 
 
 @pytest.mark.asyncio

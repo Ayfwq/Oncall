@@ -11,6 +11,7 @@ __pycache__/
 data/
 frontend/node_modules/
 frontend/dist/
+.vite/
 *.pyc
 *.pyo
 *.pyd

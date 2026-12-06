@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -97,6 +98,7 @@ async def prometheus_database_metrics(
                 "deadlocks",
                 "replication",
                 "cache_hit",
+                "slow_queries",
             ]
         )
         payload = result.data if isinstance(result.data, dict) else {}
@@ -116,6 +118,7 @@ async def prometheus_database_metrics(
         "db.deadlocks_total": "oncall_postgres_deadlocks_total",
         "db.cache_hit_percent": "oncall_postgres_cache_hit_percent",
         "db.replication_lag_seconds": "oncall_postgres_replication_lag_seconds",
+        "db.slow_queries": "oncall_postgres_slow_queries",
     }
     lines = []
     for source_name, metric_name in names.items():
@@ -171,6 +174,61 @@ async def prometheus_application_metrics(
     except Exception as exc:
         raise HTTPException(502, f"application metrics unavailable: {exc}")
     return PlainTextResponse(response.text, media_type="text/plain; version=0.0.4")
+
+
+@router.get(
+    "/api/prometheus/projects/{pid}/server-metrics/{component}",
+    response_class=PlainTextResponse,
+)
+async def prometheus_server_metrics(
+    pid: str,
+    component: Literal["node", "gpu", "container"],
+    token: str = Query(default=""),
+    db: AsyncSession = Depends(get_session),
+):
+    if not s.prometheus_proxy_server_scrapes:
+        raise HTTPException(404, "server metrics proxy disabled")
+    if s.prometheus_scrape_token and token != s.prometheus_scrape_token:
+        raise HTTPException(401, "invalid Prometheus scrape token")
+    project = await db.get(Project, _uuid(pid))
+    if project is None or not project.enabled:
+        raise HTTPException(404, "project not enabled")
+    config = await ProjectService(db).runtime_config(project.id, include_disabled=False)
+    server = config.server
+    url = {
+        "node": server.node_metrics_url,
+        "gpu": server.gpu_metrics_url,
+        "container": server.container_metrics_url,
+    }[component] if server and server.enabled else None
+    if not url:
+        raise HTTPException(404, "server metrics source not enabled")
+    try:
+        async with httpx.AsyncClient(
+            timeout=6, follow_redirects=True, trust_env=False
+        ) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "server metrics unavailable") from exc
+    metrics_text = response.text
+    if component == "container" and server and server.collector_url and server.collector_token:
+        log_source = next((item for item in config.log_sources if item.enabled), None)
+        parser_config = (log_source.parser_config or {}) if log_source else {}
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.0), trust_env=False) as client:
+                disk_response = await client.post(
+                    server.collector_url.rstrip("/") + "/v1/docker/disk-metrics",
+                    headers={"X-Oncall-Token": server.collector_token},
+                    json={
+                        "compose_project": parser_config.get("compose_project"),
+                        "services": parser_config.get("services", []),
+                    },
+                )
+                disk_response.raise_for_status()
+                metrics_text = metrics_text.rstrip() + "\n" + disk_response.text
+        except httpx.HTTPError as exc:
+            logger.warning("container writable-layer metrics unavailable for project %s: %s", project.id, exc)
+    return PlainTextResponse(metrics_text, media_type="text/plain; version=0.0.4")
 
 
 @router.get("/api/monitoring/metrics")

@@ -102,8 +102,8 @@ async def test_search_knowledge_tool_writes_retrieval_trace(rag_kb, db):
     await db.refresh(run)
     conv_id, run_id = conv.id, run.id
 
-    from oncall.mcp.backend import ToolExecutionContext
-    from oncall.mcp.client import MCPToolClient
+    from oncall.tools.context import ToolExecutionContext
+    from oncall.tools.client import MCPToolClient
 
     ctx = ToolExecutionContext(project_id=None, incident_id=None, agent_run_id=run_id)
     result = await MCPToolClient(db).execute(

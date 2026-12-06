@@ -47,8 +47,16 @@ class ServerExportersIntegration:
 
     name = "server"
 
-    def __init__(self, server: MonitoredServerDTO | None):
+    def __init__(
+        self,
+        server: MonitoredServerDTO | None,
+        *,
+        compose_project: str | None = None,
+        compose_services: list[str] | None = None,
+    ):
         self.server = server
+        self.compose_project = compose_project
+        self.compose_services = set(compose_services or [])
 
     async def _scrape(self, url: str) -> tuple[list[Any], int]:
         # Monitoring targets must be reached directly. Inheriting HTTP_PROXY can
@@ -87,19 +95,30 @@ class ServerExportersIntegration:
             (1.0 - memory_available / memory_total) * 100.0 if memory_total > 0 else 0.0
         )
 
-        root_size = root_avail = None
+        filesystems: dict[tuple[str, str, str], dict[str, float | str]] = {}
         for sample in samples:
             if sample.name not in {"node_filesystem_size_bytes", "node_filesystem_avail_bytes"}:
                 continue
-            if sample.labels.get("mountpoint") != "/":
+            labels = sample.labels
+            if labels.get("fstype") in {"tmpfs", "overlay", "rootfs"}:
                 continue
-            if sample.name == "node_filesystem_size_bytes":
-                root_size = float(sample.value)
-            else:
-                root_avail = float(sample.value)
-        root_size = root_size or 0.0
-        root_avail = root_avail or 0.0
-        disk_percent = (1.0 - root_avail / root_size) * 100.0 if root_size > 0 else 0.0
+            key = (labels.get("device", ""), labels.get("fstype", ""), labels.get("mountpoint", ""))
+            row = filesystems.setdefault(
+                key, {"device": key[0], "fstype": key[1], "mountpoint": key[2]}
+            )
+            row["size" if sample.name == "node_filesystem_size_bytes" else "available"] = float(
+                sample.value
+            )
+        usable_filesystems = [
+            row
+            for row in filesystems.values()
+            if float(row.get("size", 0.0)) > 0 and "available" in row
+        ]
+        fullest_filesystem = max(
+            usable_filesystems,
+            key=lambda row: 1.0 - float(row["available"]) / float(row["size"]),
+            default=None,
+        )
 
         ignored_devices = {"lo"}
         counters = {
@@ -124,33 +143,94 @@ class ServerExportersIntegration:
             "host.cpu.percent": max(0.0, min(100.0, cpu_percent)),
             "host.memory.percent": max(0.0, min(100.0, memory_percent)),
             "host.memory.available_bytes": memory_available,
-            "host.disk.usage_percent": max(0.0, min(100.0, disk_percent)),
-            "host.disk.free_bytes": root_avail,
             "host.disk.read_bytes_per_sec": 0.0,
             "host.disk.write_bytes_per_sec": 0.0,
             "host.net.rx_bytes_per_sec": 0.0,
             "host.net.tx_bytes_per_sec": 0.0,
             "host.load.1m": _one(samples, "node_load1") or 0.0,
         }
+        if fullest_filesystem:
+            size = float(fullest_filesystem["size"])
+            available = float(fullest_filesystem["available"])
+            disk_percent = (1.0 - available / size) * 100.0
+            signals.update(
+                {
+                    "host.disk.usage_percent": max(0.0, min(100.0, disk_percent)),
+                    "host.disk.free_bytes": available,
+                }
+            )
         resources = {
             "cpu_count": len(
                 {s.labels.get("cpu") for s in samples if s.name == "node_cpu_seconds_total"}
             ),
             "boot_time": _one(samples, "node_boot_time_seconds"),
             "counters": counters,
-            "disk_root": "/",
+            "disk_mountpoint": (
+                str(fullest_filesystem["mountpoint"]) if fullest_filesystem else None
+            ),
         }
         return signals, resources
 
     @staticmethod
-    def _container_signals(samples: list[Any]) -> tuple[dict[str, float], dict[str, Any]]:
+    def _container_signals(
+        samples: list[Any],
+        *,
+        compose_project: str | None = None,
+        compose_services: set[str] | None = None,
+    ) -> tuple[dict[str, float], dict[str, Any]]:
         container_samples = [sample for sample in samples if sample.name.startswith("container_")]
+        if compose_project:
+            container_samples = [
+                sample
+                for sample in container_samples
+                if sample.labels.get("container_label_com_docker_compose_project")
+                == compose_project
+                and (
+                    not compose_services
+                    or sample.labels.get("container_label_com_docker_compose_service")
+                    in compose_services
+                )
+            ]
         if not container_samples:
             raise ValueError(
-                "endpoint is reachable but does not contain cAdvisor container metrics"
+                "endpoint is reachable but does not contain cAdvisor metrics for the configured Compose project"
             )
         container_names = {
             sample.labels.get("name") for sample in container_samples if sample.labels.get("name")
+        }
+        compose_projects = {
+            sample.labels["container_label_com_docker_compose_project"]
+            for sample in container_samples
+            if sample.name in {"container_cpu_usage_seconds_total", "container_memory_working_set_bytes"}
+            and sample.labels.get("container_label_com_docker_compose_project")
+        }
+        compose_services = {
+            sample.labels["container_label_com_docker_compose_service"]
+            for sample in container_samples
+            if sample.name in {"container_cpu_usage_seconds_total", "container_memory_working_set_bytes"}
+            and sample.labels.get("container_label_com_docker_compose_service")
+        }
+        def belongs_to_container(sample: Any) -> bool:
+            labels = sample.labels
+            return bool(
+                labels.get("container_label_com_docker_compose_project")
+                or labels.get("container_label_com_docker_compose_service")
+                or (labels.get("name") and labels.get("id", "/") != "/")
+            )
+
+        capabilities = {
+            "cpu": any(
+                x.name == "container_cpu_usage_seconds_total" and belongs_to_container(x)
+                for x in container_samples
+            ),
+            "memory": any(
+                x.name == "container_memory_working_set_bytes" and belongs_to_container(x)
+                for x in container_samples
+            ),
+            "disk": any(
+                x.name == "container_fs_usage_bytes" and belongs_to_container(x)
+                for x in container_samples
+            ),
         }
         return (
             {
@@ -161,6 +241,9 @@ class ServerExportersIntegration:
             {
                 "metric_samples": len(container_samples),
                 "containers": sorted(container_names),
+                "compose_projects": sorted(compose_projects),
+                "compose_services": sorted(compose_services),
+                "capabilities": capabilities,
             },
         )
 
@@ -168,21 +251,30 @@ class ServerExportersIntegration:
     def _gpu_signals(
         samples: list[Any],
     ) -> tuple[dict[str, float], dict[str, dict[str, float]], dict[str, Any]]:
-        devices: dict[str, dict[str, Any]] = {}
-        metric_map = {
-            "DCGM_FI_DEV_GPU_UTIL": "utilization_percent",
-            "DCGM_FI_DEV_FB_USED": "memory_used_mib",
-            "DCGM_FI_DEV_FB_FREE": "memory_free_mib",
-            "DCGM_FI_DEV_GPU_TEMP": "temperature_celsius",
-            "DCGM_FI_DEV_POWER_USAGE": "power_watts",
+        gpu_metric_names = {
+            "nvidia_smi_gpu_info",
+            "DCGM_FI_DEV_GPU_UTIL",
+            "nvidia_smi_utilization_gpu_ratio",
+            "DCGM_FI_DEV_FB_USED",
+            "DCGM_FI_DEV_FB_FREE",
+            "nvidia_smi_memory_used_bytes",
+            "nvidia_smi_memory_total_bytes",
+            "DCGM_FI_DEV_GPU_TEMP",
+            "nvidia_smi_temperature_gpu",
+            "DCGM_FI_DEV_POWER_USAGE",
+            "nvidia_smi_power_draw_watts",
         }
+        devices: dict[str, dict[str, Any]] = {}
         for sample in samples:
-            field = metric_map.get(sample.name)
-            if not field:
+            name = sample.name
+            # Exporters also publish scrape-health and collector metrics. Those
+            # have no GPU identity and must not create a synthetic "GPU 0".
+            if name not in gpu_metric_names:
                 continue
             key = (
                 sample.labels.get("UUID")
                 or sample.labels.get("gpu")
+                or sample.labels.get("uuid")
                 or sample.labels.get("Hostname")
                 or "0"
             )
@@ -195,13 +287,36 @@ class ServerExportersIntegration:
                     or "NVIDIA GPU",
                 },
             )
-            row[field] = float(sample.value)
+            if name == "nvidia_smi_gpu_info":
+                row["name"] = sample.labels.get("name") or row["name"]
+            elif name == "DCGM_FI_DEV_GPU_UTIL":
+                row["utilization_percent"] = float(sample.value)
+            elif name == "nvidia_smi_utilization_gpu_ratio":
+                row["utilization_percent"] = float(sample.value) * 100.0
+            elif name == "DCGM_FI_DEV_FB_USED":
+                row["memory_used_bytes"] = float(sample.value) * 1024 * 1024
+            elif name == "DCGM_FI_DEV_FB_FREE":
+                row["memory_free_bytes"] = float(sample.value) * 1024 * 1024
+            elif name == "nvidia_smi_memory_used_bytes":
+                row["memory_used_bytes"] = float(sample.value)
+            elif name == "nvidia_smi_memory_total_bytes":
+                row["memory_total_bytes"] = float(sample.value)
+            elif name == "DCGM_FI_DEV_GPU_TEMP":
+                row["temperature_celsius"] = float(sample.value)
+            elif name == "nvidia_smi_temperature_gpu":
+                row["temperature_celsius"] = float(sample.value)
+            elif name == "DCGM_FI_DEV_POWER_USAGE":
+                row["power_watts"] = float(sample.value)
+            elif name == "nvidia_smi_power_draw_watts":
+                row["power_watts"] = float(sample.value)
         resource_signals: dict[str, dict[str, float]] = {}
         rows = []
         for key, row in devices.items():
-            used = float(row.get("memory_used_mib", 0.0))
-            free = float(row.get("memory_free_mib", 0.0))
-            memory_percent = used / (used + free) * 100.0 if used + free > 0 else 0.0
+            used = float(row.get("memory_used_bytes", 0.0))
+            total = float(row.get("memory_total_bytes", 0.0))
+            free = float(row.get("memory_free_bytes", 0.0))
+            capacity = total or used + free
+            memory_percent = used / capacity * 100.0 if capacity > 0 else 0.0
             row["memory_percent"] = memory_percent
             rows.append(row)
             resource_signals[f"gpu:{key}"] = {
@@ -256,7 +371,11 @@ class ServerExportersIntegration:
 
         try:
             container_samples, size = await self._scrape(self.server.container_metrics_url)
-            container_signals, container_resources = self._container_signals(container_samples)
+            container_signals, container_resources = self._container_signals(
+                container_samples,
+                compose_project=self.compose_project,
+                compose_services=self.compose_services,
+            )
             signals.update(container_signals)
             resources["container"] = {
                 "ok": True,

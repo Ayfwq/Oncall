@@ -46,4 +46,4 @@ Collector 镜像由 GitHub Actions 发布至 `ghcr.io/ayfwq/oncall-collector`；
 
 ## 运行边界
 
-数字异常由 Prometheus 判断；LLM 按证据诊断。PostgreSQL 保存业务事实，Milvus 是可重建索引。8 个 MCP 工具均只读，项目范围由运行时注入。公网访问需由反向代理控制管理 API 权限。
+数字异常由 Prometheus 判断；LLM 按证据诊断。PostgreSQL 保存业务事实，Milvus 是可重建索引。9 个 MCP 工具均只读，项目范围由运行时注入。公网访问需由反向代理控制管理 API 权限。

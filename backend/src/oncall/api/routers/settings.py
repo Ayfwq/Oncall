@@ -719,6 +719,6 @@ async def delete_feishu_settings(
 
 @router.get("/api/settings/tool-contracts")
 async def settings_mcp_tools(user=Depends(current_user)):
-    from oncall.mcp.contracts import public_tool_specs
+    from oncall.tools.definitions import public_tool_specs
 
     return {"tools": public_tool_specs()}

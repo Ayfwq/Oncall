@@ -1,12 +1,18 @@
 """The active remote-Python signal contract has one source of truth."""
 
-from oncall.monitoring.signals import PYTHON_GPU_SIGNALS, PYTHON_SIGNALS, SUPPORTED_SIGNALS
+from oncall.monitoring.signals import (
+    CONTAINER_SIGNALS,
+    PYTHON_GPU_SIGNALS,
+    PYTHON_SIGNALS,
+    SUPPORTED_SIGNALS,
+)
 
 
 def test_base_and_gpu_signal_counts_are_stable():
     assert len(PYTHON_SIGNALS) == 24
     assert len(PYTHON_GPU_SIGNALS) == 6
-    assert len(SUPPORTED_SIGNALS) == 43
+    assert len(CONTAINER_SIGNALS) == 10
+    assert len(SUPPORTED_SIGNALS) == 53
     assert not set(PYTHON_SIGNALS) & set(PYTHON_GPU_SIGNALS)
 
 

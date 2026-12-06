@@ -156,6 +156,7 @@ class PrometheusIntegration:
 
         routes: dict[str, dict[str, Any]] = {}
         has_counter = False
+        has_latency_histogram = False
         # pass 1: request counters are authoritative for totals/errors. Detect them
         # by shape (a counter carrying both a route label and a status label) rather
         # than by name, because frameworks disagree: instrumentator v8 emits
@@ -204,6 +205,8 @@ class PrometheusIntegration:
                 for s in fam.samples
             ):
                 continue
+            if any(s.name.endswith("_bucket") and "le" in s.labels for s in fam.samples):
+                has_latency_histogram = True
             for s in fam.samples:
                 handler = _route_of(s.labels, src.route_label)
                 r = routes.setdefault(handler, _new_route())
@@ -225,12 +228,15 @@ class PrometheusIntegration:
                 "ok": True,
                 "routes": len(routes),
                 "process_metrics": process["cpu_seconds_total"] is not None,
+                "http_request_metrics": bool(routes),
+                "http_status_metrics": has_counter,
+                "http_latency_histogram": has_latency_histogram,
             },
         }
 
     async def collect(self) -> CollectResult:
-        signals: dict[str, float] = {}
-        resource_signals: dict[str, dict[str, float]] = {}
+        signals: dict[str, float | None] = {}
+        resource_signals: dict[str, dict[str, float | None]] = {}
         resources: dict[str, Any] = {"sources": []}
         any_ok = False
         global_req_delta = 0.0
@@ -342,13 +348,26 @@ class PrometheusIntegration:
                 p95 = _hist_quantile(interval_buckets, 0.95) * 1000.0
                 p99 = _hist_quantile(interval_buckets, 0.99) * 1000.0
 
-                resource_signals[route_key] = {
-                    "app.http.rps": rps,
-                    "app.http.error_rate": err_rate,
-                    "app.http.p95_ms": p95,
-                    "app.http.p99_ms": p99,
-                    "app.http.availability": avail,
-                }
+                # A one-off setup probe has no prior scrape sample, so rates
+                # and interval percentiles are unknown rather than zero. The
+                # managed Prometheus scrape computes these from its 5m history.
+                resource_signals[route_key] = (
+                    {
+                        "app.http.rps": rps,
+                        "app.http.error_rate": err_rate,
+                        "app.http.p95_ms": p95,
+                        "app.http.p99_ms": p99,
+                        "app.http.availability": avail,
+                    }
+                    if self.persist_state
+                    else {
+                        "app.http.rps": None,
+                        "app.http.error_rate": None,
+                        "app.http.p95_ms": None,
+                        "app.http.p99_ms": None,
+                        "app.http.availability": None,
+                    }
+                )
                 if self.persist_state:
                     await self._put_cursor(cursor_route_key, "_total", cum_total)
                     await self._put_cursor(cursor_route_key, "_5xx", cum_5xx)
@@ -385,13 +404,17 @@ class PrometheusIntegration:
             signals.update(
                 {
                     "app.up": 1.0,
-                    "app.http.rps": global_rps,
-                    "app.http.error_rate": (global_err_delta / global_req_delta)
-                    if global_req_delta > 0
-                    else 0.0,
-                    "app.http.p95_ms": global_p95,
-                    "app.http.p99_ms": global_p99,
-                    "app.http.availability": global_availability,
+                    "app.http.rps": global_rps if self.persist_state else None,
+                    "app.http.error_rate": (
+                        (global_err_delta / global_req_delta)
+                        if global_req_delta > 0
+                        else 0.0
+                    )
+                    if self.persist_state
+                    else None,
+                    "app.http.p95_ms": global_p95 if self.persist_state else None,
+                    "app.http.p99_ms": global_p99 if self.persist_state else None,
+                    "app.http.availability": global_availability if self.persist_state else None,
                 }
             )
             if process_count:
@@ -399,7 +422,9 @@ class PrometheusIntegration:
                     {
                         "process.target.alive": 1.0,
                         "process.target.count": process_count,
-                        "process.target.cpu_percent_sum": process_cpu_percent,
+                        "process.target.cpu_percent_sum": process_cpu_percent
+                        if self.persist_state
+                        else None,
                         "process.target.rss_bytes_sum": process_rss_bytes,
                         "process.target.virtual_memory_bytes_sum": process_virtual_memory_bytes,
                         "process.target.open_fds_sum": process_open_fds,

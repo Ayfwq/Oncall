@@ -7,7 +7,7 @@ from mcp.server.lowlevel import Server
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 
 from oncall.domain.schemas import ToolResult
-from oncall.mcp.contracts import TOOL_SPECS
+from oncall.tools.definitions import TOOL_SPECS
 
 ToolExecutor = Callable[[str, dict], Awaitable[ToolResult]]
 logger = logging.getLogger(__name__)

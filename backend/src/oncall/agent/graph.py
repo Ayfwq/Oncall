@@ -31,9 +31,9 @@ from oncall.infrastructure.db.models import (
     IncidentEvidence,
     Notification,
 )
-from oncall.mcp.backend import ToolExecutionContext
-from oncall.mcp.client import MCPToolClient
-from oncall.mcp.contracts import ALLOWED_TOOLS
+from oncall.tools.context import ToolExecutionContext
+from oncall.tools.client import MCPToolClient
+from oncall.tools.definitions import ALLOWED_TOOLS
 from oncall.monitoring.signals import SUPPORTED_SIGNALS
 from oncall.security.redact import redact_text
 
@@ -54,18 +54,19 @@ _INCIDENT_QUERY_HINTS_BY_ALERT = {
     "OncallHostExporterDown": "Node Exporter 服务器指标采集器不可用 主机监控故障排查",
     "OncallApplicationErrorRateHigh": "Python 应用 5xx 错误率过高 应用错误 排查处理方案",
     "OncallApplicationLatencyHigh": "Python 应用接口 P95 延迟过高 响应变慢 排查处理方案",
+    "OncallHostCpuHigh": "服务器 CPU 使用率过高 高负载 热点进程 排查处理方案",
     "OncallHostMemoryHigh": "服务器内存使用率过高 内存不足 OOM 排查处理方案",
     "OncallHostDiskHigh": "服务器磁盘使用率过高 磁盘空间不足 排查处理方案",
     "OncallDatabaseDown": "PostgreSQL 数据库不可用 数据库连接失败 健康检查 排查处理方案",
     "OncallDatabaseConnectionsHigh": "PostgreSQL 数据库连接使用率过高 连接池耗尽 排查处理方案",
     "OncallDatabaseLockWait": "PostgreSQL 数据库锁等待 阻塞事务 排查处理方案",
+    "OncallDatabaseDeadlocks": "PostgreSQL 数据库死锁 死锁累计 SQL 事务冲突 排查处理方案",
     "OncallDatabaseLongTransaction": "PostgreSQL 数据库长事务 pg_stat_activity 排查处理方案",
     "OncallDatabaseReplicationLagHigh": "PostgreSQL 数据库复制延迟过高 主从同步 排查处理方案",
     "OncallContainerMetricsDown": "cAdvisor Docker 容器指标采集器不可用 容器监控故障排查",
     "OncallContainerMemoryHigh": "Docker 容器内存使用率过高 OOM 内存限制 排查处理方案",
     "OncallContainerCpuHigh": "Docker 容器 CPU 使用率过高 高负载 热点进程 排查处理方案",
-    # Kept for development smoke tests and future host CPU rule support.
-    "OncallHostCpuHigh": "服务器 CPU 使用率过高 高负载 热点进程 排查处理方案",
+    "OncallContainerOomKilled": "Docker 容器发生 OOM 内存不足 容器被系统终止 排查处理方案",
 }
 
 
@@ -85,6 +86,242 @@ def build_knowledge_query(state: OncallState) -> str:
     is_incident = bool(anomaly or summary or state.get("incident_id"))
     if not is_incident:
         return current[:1000]
+
+
+def _current_metric_number(metrics: dict[str, Any], key: str) -> float | None:
+    rows = metrics.get(key) or []
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        raw = row.get("value") if isinstance(row, dict) else None
+        if isinstance(raw, list) and len(raw) > 1:
+            try:
+                value = float(raw[1])
+                if value == value and abs(value) != float("inf"):
+                    return value
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _container_metric_number(
+    metrics: dict[str, Any], key: str, container: dict[str, Any]
+) -> float | None:
+    rows = metrics.get(key) or []
+    name = str(container.get("name") or "").lstrip("/")
+    service = str(container.get("service") or "")
+    for row in (rows if isinstance(rows, list) else []):
+        if not isinstance(row, dict):
+            continue
+        labels = row.get("metric") or {}
+        label_name = str(labels.get("name") or "").lstrip("/")
+        label_service = labels.get("container_label_com_docker_compose_service")
+        if name and label_name != name and (not service or label_service != service):
+            continue
+        raw = row.get("value")
+        if isinstance(raw, list) and len(raw) > 1:
+            try:
+                value = float(raw[1])
+                if value == value and abs(value) != float("inf"):
+                    return value
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _bytes_text(value: float | None) -> str:
+    if value is None:
+        return "未采到"
+    if abs(value) >= 1024**3:
+        return f"{value / 1024**3:.1f} GiB"
+    if abs(value) >= 1024**2:
+        return f"{value / 1024**2:.1f} MiB"
+    return f"{value:.0f} B"
+
+
+def _percent_text(value: float | None) -> str:
+    return "未采到" if value is None else f"{value:.1f}%"
+
+
+def _number_text(value: float | None, suffix: str = "") -> str:
+    return "未采到" if value is None else f"{value:.2f}{suffix}"
+
+
+def _metrics_overview_answer(metric_data: dict[str, Any], runtime_data: dict[str, Any]) -> str:
+    metrics = metric_data.get("metrics") or {}
+    lines = ["我已读取绑定项目的实时监控数据。数值来自 Prometheus 和 Collector；无样本项标为‘未采到’。", "", "**主机**"]
+    exporter_up = _current_metric_number(metrics, "host.exporter.up")
+    host_cpu = _current_metric_number(metrics, "host.cpu.percent")
+    host_mem = _current_metric_number(metrics, "host.memory.percent")
+    host_available = _current_metric_number(metrics, "host.memory.available_bytes")
+    host_disk = _current_metric_number(metrics, "host.disk.usage_percent")
+    host_free = _current_metric_number(metrics, "host.disk.free_bytes")
+    lines.append(f"- Node Exporter：{'UP' if exporter_up == 1 else 'DOWN' if exporter_up == 0 else '未采到'}。")
+    lines.append(f"- CPU {_percent_text(host_cpu)}；内存 {_percent_text(host_mem)}（可用 {_bytes_text(host_available)}）；磁盘最高使用率 {_percent_text(host_disk)}（剩余 {_bytes_text(host_free)}）。")
+    lines.append(
+        "- 磁盘读/写 "
+        + _bytes_text(_current_metric_number(metrics, "host.disk.read_bytes_per_sec"))
+        + "/秒、"
+        + _bytes_text(_current_metric_number(metrics, "host.disk.write_bytes_per_sec"))
+        + "/秒；网络收/发 "
+        + _bytes_text(_current_metric_number(metrics, "host.net.rx_bytes_per_sec"))
+        + "/秒、"
+        + _bytes_text(_current_metric_number(metrics, "host.net.tx_bytes_per_sec"))
+        + "/秒；1 分钟负载 "
+        + _number_text(_current_metric_number(metrics, "host.load.1m"))
+        + "。"
+    )
+
+    app_up = _current_metric_number(metrics, "app.up")
+    rps = _current_metric_number(metrics, "app.http.rps")
+    error_rate = _current_metric_number(metrics, "app.http.error_rate")
+    availability = _current_metric_number(metrics, "app.http.availability")
+    p95 = _current_metric_number(metrics, "app.http.p95_ms")
+    p99 = _current_metric_number(metrics, "app.http.p99_ms")
+    lines.extend(["", "**HTTP 应用**"])
+    lines.append(
+        "- /metrics 抓取状态："
+        + ("UP" if app_up == 1 else "DOWN" if app_up == 0 else "没有样本")
+        + f"；请求速率 {('未采到' if rps is None else f'{rps:.3f} 次/秒')}；"
+        + f"5xx 错误率 {_percent_text(None if error_rate is None else error_rate * 100)}；"
+        + f"非 5xx 请求成功率 {_percent_text(availability)}；"
+        + f"P95 {('未采到' if p95 is None else f'{p95:.1f} ms')}；"
+        + f"P99 {('未采到' if p99 is None else f'{p99:.1f} ms')}。"
+    )
+
+    process_count = _current_metric_number(metrics, "process.target.count")
+    process_alive = _current_metric_number(metrics, "process.target.alive")
+    process_cpu = _current_metric_number(metrics, "process.target.cpu_percent_sum")
+    process_rss = _current_metric_number(metrics, "process.target.rss_bytes_sum")
+    process_vms = _current_metric_number(metrics, "process.target.virtual_memory_bytes_sum")
+    process_fds = _current_metric_number(metrics, "process.target.open_fds_sum")
+    process_uptime = _current_metric_number(metrics, "process.target.uptime_seconds")
+    lines.extend(
+        [
+            "",
+            "**应用进程**",
+            f"- 存活进程 {('未采到' if process_alive is None else f'{process_alive:g}')} / 目标数 {('未采到' if process_count is None else f'{process_count:g}')}；"
+            f"CPU {_percent_text(process_cpu)}；RSS {_bytes_text(process_rss)}；虚拟内存 {_bytes_text(process_vms)}；"
+            f"打开文件数 {('未采到' if process_fds is None else f'{process_fds:g}')}；"
+            f"运行时长 {('未采到' if process_uptime is None else f'{process_uptime / 3600:.1f} 小时')}。",
+        ]
+    )
+
+    lines.extend(["", "**容器**"])
+    runtime_containers = (runtime_data.get("containers") or []) if isinstance(runtime_data, dict) else []
+    if not runtime_containers:
+        # cAdvisor may still provide resource series when Docker lifecycle inspection fails.
+        discovered: dict[str, dict[str, str]] = {}
+        for row in metrics.get("container.status.last_seen") or []:
+            if not isinstance(row, dict):
+                continue
+            labels = row.get("metric") or {}
+            service = str(labels.get("container_label_com_docker_compose_service") or "")
+            name = str(labels.get("name") or "").lstrip("/")
+            if service or name:
+                key = name or service
+                discovered[key] = {"name": name or service, "service": service or name, "status": "未知"}
+        runtime_containers = list(discovered.values())
+    if runtime_containers:
+        lines.append(f"- Collector 读取到 {len(runtime_containers)} 个容器：")
+        for item in runtime_containers[:12]:
+            service = item.get("service") or item.get("name") or "未知服务"
+            state = item.get("status") or "未知"
+            health = item.get("health_status")
+            cpu = _container_metric_number(metrics, "container.cpu.percent", item)
+            memory = _container_metric_number(metrics, "container.memory.usage_percent", item)
+            memory_used = _container_metric_number(metrics, "container.memory.working_set_bytes", item)
+            memory_limit = _container_metric_number(metrics, "container.memory.limit_bytes", item)
+            disk = _container_metric_number(metrics, "container.disk.usage_bytes", item)
+            net_rx = _container_metric_number(metrics, "container.network.rx_bytes_per_sec", item)
+            net_tx = _container_metric_number(metrics, "container.network.tx_bytes_per_sec", item)
+            if cpu is None:
+                cpu = item.get("cpu_percent")
+            if memory is None:
+                memory = item.get("memory_percent")
+            health_label = {"healthy": "健康", "unhealthy": "不健康", "starting": "启动中"}.get(health, health)
+            suffix = f"，健康检查={health_label}" if health else ""
+            memory_label = "未设置硬上限" if memory_limit == 0 else _percent_text(
+                None if memory is None else float(memory)
+            )
+            memory_limit_label = "无硬上限" if memory_limit == 0 else _bytes_text(memory_limit)
+            details = []
+            if cpu is not None:
+                details.append(f"CPU {float(cpu):.1f}%")
+            if memory is not None:
+                details.append(f"内存 {_percent_text(float(memory))}")
+            if disk is not None:
+                details.append(f"磁盘 {_bytes_text(float(disk))}")
+            else:
+                details.append("磁盘未采到")
+            if memory_limit == 0:
+                details.append(f"内存{memory_label}，用量/上限 {_bytes_text(memory_used)}/{memory_limit_label}")
+            else:
+                details.append(f"内存用量/上限 {_bytes_text(memory_used)}/{memory_limit_label}")
+            details.append(f"网络收/发 {_bytes_text(net_rx)}/秒、{_bytes_text(net_tx)}/秒")
+            lines.append(
+                f"  - {service}: {state}{suffix}"
+                + (f"；{'，'.join(details)}" if details else "")
+            )
+    else:
+        count = _current_metric_number(metrics, "container.count")
+        lines.append(
+            "- "
+            + (f"cAdvisor 有 {int(count)} 个运行中容器样本" if count is not None else "没有取得容器状态")
+            + "；Collector 运行状态查询未返回容器列表。"
+        )
+
+    active = _current_metric_number(metrics, "db.connections.active")
+    maximum = _current_metric_number(metrics, "db.connections.max")
+    db_usage = _current_metric_number(metrics, "db.connections.utilization_percent")
+    locks = _current_metric_number(metrics, "db.lock_waits")
+    long_tx = _current_metric_number(metrics, "db.long_transactions")
+    db_up = _current_metric_number(metrics, "db.up")
+    deadlocks = _current_metric_number(metrics, "db.deadlocks_total")
+    cache_hit = _current_metric_number(metrics, "db.cache_hit_percent")
+    replication_lag = _current_metric_number(metrics, "db.replication_lag_seconds")
+    lines.extend(["", "**PostgreSQL**"])
+    if db_up is None:
+        lines.append("- 未配置或未采到 PostgreSQL 指标。")
+    else:
+        connection = (
+            "未采到连接数"
+            if active is None or maximum is None
+            else f"连接 {active:g}/{maximum:g}，使用率 {_percent_text(db_usage)}"
+        )
+        lines.append(
+            f"- {'可连接' if db_up == 1 else '不可连接'}；{connection}；"
+            f"锁等待 {('未采到' if locks is None else f'{locks:g}')}；"
+            f"长事务 {('未采到' if long_tx is None else f'{long_tx:g}')}；"
+            f"累计死锁 {('未采到' if deadlocks is None else f'{deadlocks:g}')}；"
+            f"缓存命中率 {_percent_text(cache_hit)}；"
+            f"复制延迟 {('未采到' if replication_lag is None else f'{replication_lag:.3f} 秒')}。"
+        )
+    diagnostics = metric_data.get("diagnostic_only") or []
+    log_only = sorted(
+        set(diagnostics)
+        & {"log.collector.up", "log.error_count", "log.exception_count", "db.slow_queries"}
+    )
+    if log_only:
+        lines.extend(
+            [
+                "",
+                "**日志类信号（不属于 Prometheus 时序指标）**",
+                "- 应用错误/异常日志与慢 SQL 需通过 Collector 日志工具读取；不会出现在 `/metrics` 的 PromQL 结果中。当前这类项目："
+                + "、".join(log_only)
+                + "。",
+            ]
+        )
+    gpu_up = _current_metric_number(metrics, "host.gpu.exporter.up")
+    if gpu_up is None:
+        lines.extend(["", "**GPU**", "- 未采到 GPU exporter 指标（服务器未配置 GPU exporter 时属于预期情况）。"])
+    lines.extend(
+        [
+            "",
+            "说明：HTTP 抓取状态表示 Prometheus 能否读取 `/metrics`，不等同于完整业务链路可用性。没有 HTTP 请求样本时，请求率、5xx、成功率和 P95/P99 会显示‘未采到’，不会误报为 0。",
+        ]
+    )
+    return "\n".join(lines)
 
     # Do not pollute an incident query with the generic monitor instruction.
     generic_monitor_message = current.startswith("请基于当前 Incident")
@@ -590,6 +827,10 @@ class OncallGraphRuntime:
         )
         if route.get("intent") == "active_alerts":
             route["allowed_tools"] = ["query_active_alerts"]
+        elif route.get("intent") == "database_connections":
+            route["allowed_tools"] = ["query_database_health"]
+        elif route.get("intent") == "project_metrics_overview":
+            route["allowed_tools"] = ["query_current_metrics", "query_runtime_resources"]
         elif route.get("requires_realtime"):
             route["allowed_tools"] = [x["name"] for x in self.tool_specs]
         elif route.get("requires_knowledge"):
@@ -699,6 +940,75 @@ class OncallGraphRuntime:
                 "exhausted": True,
                 "stop_reason": "reason_budget",
                 "decision": {"action": "final", "rationale": "budget exhausted", "answer": None},
+            }
+        if state.get("intent") == "database_connections":
+            evidence = next(
+                (
+                    item for item in reversed(state.get("evidence") or [])
+                    if item.get("source_tool") == "query_database_health"
+                ),
+                None,
+            )
+            if evidence is None:
+                decision = {
+                    "action": "tool",
+                    "tool_name": "query_database_health",
+                    "tool_args": {"checks": ["connections"]},
+                    "rationale": "读取当前项目的 PostgreSQL 连接数据",
+                }
+            else:
+                signals = (evidence.get("data") or {}).get("signals") or {}
+                count = signals.get("db.connections.active")
+                maximum = signals.get("db.connections.max")
+                usage = signals.get("db.connections.utilization_percent")
+                answer = "暂时无法读取当前项目的 PostgreSQL 连接数据。"
+                if evidence.get("ok") and all(value is not None for value in (count, maximum, usage)):
+                    answer = f"当前 PostgreSQL 连接数为 **{count:g} / {maximum:g}**，连接使用率为 **{usage:g}%**。"
+                decision = {"action": "final", "answer": answer}
+            return {
+                "reason_loops": loops,
+                "reason_steps_left": max(0, state.get("reason_loop_budget", 4) - loops),
+                "decision": decision,
+            }
+        if state.get("intent") == "project_metrics_overview":
+            evidence = state.get("evidence") or []
+            metric_evidence = next(
+                (x for x in reversed(evidence) if x.get("source_tool") == "query_current_metrics"),
+                None,
+            )
+            runtime_evidence = next(
+                (x for x in reversed(evidence) if x.get("source_tool") == "query_runtime_resources"),
+                None,
+            )
+            if metric_evidence is None:
+                decision = {
+                    "action": "tool",
+                    "tool_name": "query_current_metrics",
+                    "tool_args": {},
+                    "rationale": "读取项目所有已配置 Prometheus 指标",
+                }
+            elif runtime_evidence is None:
+                decision = {
+                    "action": "tool",
+                    "tool_name": "query_runtime_resources",
+                    "tool_args": {
+                        # cAdvisor already supplied CPU and memory; ask Docker only
+                        # for inexpensive lifecycle state so a slow `stats` call
+                        # cannot hide the metric summary.
+                        "checks": ["status", "restarts", "oom"],
+                        "top_n": 12,
+                    },
+                    "rationale": "补充查询 Collector 读取到的 Docker 容器状态",
+                }
+            else:
+                answer = _metrics_overview_answer(
+                    metric_evidence.get("data") or {}, runtime_evidence.get("data") or {}
+                )
+                decision = {"action": "final", "answer": answer}
+            return {
+                "reason_loops": loops,
+                "reason_steps_left": max(0, state.get("reason_loop_budget", 4) - loops),
+                "decision": decision,
             }
         if state.get("intent") == "active_alerts":
             if not any(
@@ -1214,7 +1524,11 @@ class OncallGraphRuntime:
                     and metric in SUPPORTED_SIGNALS
                     and any(
                         item.get("metric") == metric
-                        and any(row.get("values") for row in item.get("result", []))
+                        and any(
+                            int(row.get("sample_count", 0)) > 0
+                            or row.get("values")
+                            for row in item.get("result", [])
+                        )
                         for item in values
                     )
                 )

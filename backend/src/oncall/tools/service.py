@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import time
-from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 import httpx
@@ -14,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from oncall.application.alert_labels import severity_label, status_label
+from oncall.application.alert_labels import severity_label
 from oncall.application.project_service import ProjectService
 from oncall.domain.schemas import ToolResult
 from oncall.infrastructure.db.models import (
@@ -28,10 +29,13 @@ from oncall.infrastructure.db.models import (
 )
 from oncall.integrations.observability import RemoteObservabilityIntegration
 from oncall.integrations.prometheus_api import PrometheusClient, project_metric_promql
-from oncall.mcp.contracts import ALLOWED_TOOLS, validate_tool_args
+from oncall.tools.context import ToolExecutionContext
+from oncall.tools.definitions import ALLOWED_TOOLS, validate_tool_args
 from oncall.monitoring.signals import SUPPORTED_SIGNALS
 from oncall.rag.retrieval import KnowledgeRetriever
 from oncall.security.redact import redact_text
+
+logger = logging.getLogger(__name__)
 
 
 def _finite_metric_point(point) -> bool:
@@ -43,17 +47,7 @@ def _finite_metric_point(point) -> bool:
         return False
 
 
-@dataclass(frozen=True)
-class ToolExecutionContext:
-    project_id: UUID | None
-    incident_id: UUID | None
-    agent_run_id: UUID
-    procedure_id: UUID | None = None
-    procedure_version: int | None = None
-    procedure_step_id: str | None = None
-
-
-class DiagnosticTools:
+class ToolService:
     def __init__(self, session: AsyncSession):
         self.session = session
         self._retriever: KnowledgeRetriever | None = None
@@ -166,38 +160,68 @@ class DiagnosticTools:
             return ToolResult(
                 ok=False, summary="无法确认当前会话所属用户", error_code="CONVERSATION_REQUIRED"
             )
-        rows = (
-            await self.session.execute(
-                select(Incident, Project.name)
-                .join(Project, Project.id == Incident.project_id)
-                .where(
-                    Project.user_id == conv.user_id,
-                    Incident.resolved_at.is_(None),
-                    Incident.status.in_(["open", "investigating", "diagnosed"]),
+        projects = list(
+            (
+                await self.session.scalars(
+                    select(Project).where(Project.user_id == conv.user_id)
                 )
-                .order_by(Incident.last_seen.desc(), Incident.id.desc())
-                .limit(51)
+            ).all()
+        )
+        project_names = {str(project.id): project.name for project in projects}
+        observed_at = datetime.now().astimezone()
+        try:
+            source_alerts = await PrometheusClient().alerts()
+        except Exception as exc:
+            logger.warning("current Prometheus alerts unavailable", exc_info=exc)
+            return ToolResult(
+                ok=False,
+                summary="Prometheus 当前告警查询失败，无法确认实时告警状态",
+                observed_at=observed_at,
+                data={"source": "prometheus"},
+                error_code="ALERTS_UNAVAILABLE",
             )
-        ).all()
-        alerts = [
-            {
-                "incident_id": str(inc.id),
-                "project": project_name,
-                "alertname": inc.anomaly_type,
-                "resource": inc.resource_key,
-                "severity": severity_label(inc.severity),
-                "status": status_label(inc.status),
-                "summary": inc.summary[:400],
-                "last_seen": inc.last_seen.isoformat() if inc.last_seen else None,
-            }
-            for inc, project_name in rows[:50]
-        ]
+        alerts = []
+        for item in source_alerts:
+            if item.get("state") != "firing":
+                continue
+            labels = item.get("labels") or {}
+            project_id = str(labels.get("project_id") or "")
+            if project_id not in project_names:
+                continue
+            alertname = str(labels.get("alertname") or "PrometheusAlert")
+            annotations = item.get("annotations") or {}
+            alerts.append(
+                {
+                    "project": project_names[project_id],
+                    "alertname": alertname,
+                    "resource": str(
+                        labels.get("route")
+                        or labels.get("instance")
+                        or labels.get("service")
+                        or labels.get("name")
+                        or "default"
+                    ),
+                    "severity": severity_label(str(labels.get("severity") or "warning")),
+                    "status": "告警中",
+                    "summary": str(
+                        annotations.get("summary")
+                        or annotations.get("description")
+                        or alertname
+                    )[:400],
+                    "active_at": item.get("activeAt"),
+                    "last_seen": observed_at.isoformat(),
+                    "value": item.get("value"),
+                }
+            )
+        alerts.sort(key=lambda item: (item["project"], item["alertname"], item["resource"]))
+        truncated = len(alerts) > 50
+        alerts = alerts[:50]
         return ToolResult(
             ok=True,
-            summary=f"PulseOps 当前记录 {len(alerts)} 条未恢复告警事件"
-            + ("（仅显示最近 50 条）" if len(rows) > 50 else ""),
-            observed_at=datetime.now().astimezone(),
-            data={"source": "pulseops_incidents", "alerts": alerts, "truncated": len(rows) > 50},
+            summary=f"Prometheus 当前记录 {len(alerts)} 条 firing 告警"
+            + ("（仅显示前 50 条）" if truncated else ""),
+            observed_at=observed_at,
+            data={"source": "prometheus", "alerts": alerts, "truncated": truncated},
         )
 
     async def _incident_context(self, ctx: ToolExecutionContext) -> ToolResult:
@@ -273,7 +297,11 @@ class DiagnosticTools:
         if "gpu" in groups and metric.startswith("host.gpu."):
             return True
         prefixes = {
+            # "service" is the user-facing alias for the application's HTTP
+            # service signals; both names are part of the public tool contract.
+            "service": "app.",
             "application": "app.",
+            "container": "container.",
             "process": "process.",
             "logs": "log.",
             "database": "db.",
@@ -283,6 +311,33 @@ class DiagnosticTools:
         return any(
             group in groups and metric.startswith(prefix) for group, prefix in prefixes.items()
         )
+
+    async def _project_metric_scope(self, project_id: UUID) -> dict[str, Any]:
+        config = await ProjectService(self.session).runtime_config(project_id)
+        route_label = next(
+            (source.route_label for source in config.metrics_sources if source.enabled), None
+        )
+        compose_project = next(
+            (
+                str(source.parser_config.get("compose_project"))
+                for source in config.log_sources
+                if source.enabled and source.parser_config.get("compose_project")
+            ),
+            None,
+        )
+        compose_services = next(
+            (
+                list(source.parser_config.get("services") or [])
+                for source in config.log_sources
+                if source.enabled and source.parser_config.get("services")
+            ),
+            None,
+        )
+        return {
+            "route_label": route_label,
+            "compose_project": compose_project,
+            "compose_services": compose_services,
+        }
 
     async def _current_metrics(self, args: dict, ctx: ToolExecutionContext) -> ToolResult:
         if ctx.project_id is None:
@@ -295,18 +350,27 @@ class DiagnosticTools:
             )
         groups = set(args.get("groups") or [])
         client = PrometheusClient()
+        scope = await self._project_metric_scope(ctx.project_id)
         values: dict[str, list[dict]] = {}
         unsupported: list[str] = []
-        for metric in requested:
-            if self._metric_matches_groups(metric, groups):
-                expression = project_metric_promql(metric, ctx.project_id)
-                if expression is None:
-                    unsupported.append(metric)
-                    continue
-                try:
-                    values[metric] = await client.query(expression)
-                except Exception as exc:
-                    values[metric] = [{"error": str(exc)}]
+        semaphore = asyncio.Semaphore(8)
+
+        async def read_metric(metric: str) -> tuple[str, list[dict]] | None:
+            if not self._metric_matches_groups(metric, groups):
+                return None
+            expression = project_metric_promql(metric, ctx.project_id, **scope)
+            if expression is None:
+                unsupported.append(metric)
+                return None
+            try:
+                async with semaphore:
+                    return metric, await client.query(expression)
+            except Exception as exc:
+                return metric, [{"error": str(exc)}]
+
+        for row in await asyncio.gather(*(read_metric(metric) for metric in requested)):
+            if row is not None:
+                values[row[0]] = row[1]
         available = sum(
             any(_finite_metric_point(row.get("value")) for row in rows) for rows in values.values()
         )
@@ -339,10 +403,14 @@ class DiagnosticTools:
 
             start, end = parse_window(args["start"], args["end"], days=7)
         client = PrometheusClient()
+        scope = await self._project_metric_scope(ctx.project_id)
+        include_samples = bool(args.get("include_samples", False))
         series = []
         unsupported: list[str] = []
         for metric in metrics:
-            expression = project_metric_promql(metric, ctx.project_id, route=args.get("route"))
+            expression = project_metric_promql(
+                metric, ctx.project_id, route=args.get("route"), **scope
+            )
             if expression is None:
                 unsupported.append(metric)
                 continue
@@ -359,15 +427,27 @@ class DiagnosticTools:
                                 for sample in item["values"]
                                 if start.timestamp() <= float(sample[0]) < end.timestamp()
                             ]
+                for item in result:
+                    points = [
+                        point for point in item.get("values", []) if _finite_metric_point(point)
+                    ]
+                    item["sample_count"] = len(points)
+                    if points:
+                        numeric = [float(point[1]) for point in points]
+                        item["sample_bounds"] = [points[0], points[-1]]
+                        item["min_value"] = min(numeric)
+                        item["max_value"] = max(numeric)
+                    if not include_samples:
+                        item.pop("values", None)
                 series.append({"metric": metric, "result": result})
             except Exception as exc:
                 series.append({"metric": metric, "error": str(exc)})
         queried = sum("result" in item for item in series)
         with_samples = sum(
             any(
-                _finite_metric_point(point)
+                int(row.get("sample_count", 0)) > 0
+                or any(_finite_metric_point(point) for point in row.get("values", []))
                 for row in item.get("result", [])
-                for point in row.get("values", [])
             )
             for item in series
         )

@@ -22,6 +22,7 @@ EXPECTED = {
     ("DELETE", "/api/servers/{sid}"),
     ("POST", "/api/webhooks/alertmanager"),
     ("GET", "/api/prometheus/projects/{pid}/database-metrics"),
+    ("GET", "/api/prometheus/projects/{pid}/server-metrics/{component}"),
     ("GET", "/api/prometheus/projects/{pid}/application-metrics/{source_id}"),
     ("GET", "/api/conversations"),
     ("GET", "/api/memories"),

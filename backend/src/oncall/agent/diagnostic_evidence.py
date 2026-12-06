@@ -72,7 +72,7 @@ def correlated_sql_sample(observations: list[dict], route: str, window: dict) ->
                 and any(
                     metric_sample_in_window(sample, start, end)
                     for row in series.get("result", [])
-                    for sample in row.get("values", [])
+                    for sample in (row.get("values") or row.get("sample_bounds", []))
                 )
                 for series in data.get("series", [])
             )

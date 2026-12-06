@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -19,47 +20,170 @@ from oncall.infrastructure.db.models import (
 
 logger = logging.getLogger(__name__)
 
+_HTTP_COUNTERS = (
+    "http_requests_total",
+    "http_requests",
+    "starlette_requests_total",
+    "django_http_requests_total_before_middleware",
+    "django_http_requests_total_after_middleware",
+    "flask_http_request_total",
+)
+_HTTP_HISTOGRAM_COUNTS = (
+    "http_request_duration_seconds_count",
+    "http_server_requests_seconds_count",
+    "django_http_requests_duration_seconds_count",
+    "flask_http_request_duration_seconds_count",
+)
+_HTTP_ROUTE_BUCKETS = (
+    "http_request_duration_seconds_bucket",
+    "http_server_requests_seconds_bucket",
+    "django_http_requests_duration_seconds_bucket",
+    "flask_http_request_duration_seconds_bucket",
+)
 
-def project_metric_promql(metric: str, project_id: UUID, *, route: str | None = None) -> str | None:
+
+def _vector_or(expressions: list[str]) -> str:
+    return "(" + " or ".join(expressions) + ")"
+
+
+def _sum_family_rate(names: tuple[str, ...], selector: str) -> str:
+    """Prefer one supported instrumentation family to avoid double counting."""
+    return " or ".join(f"sum(rate({name}{selector}[5m]))" for name in names)
+
+
+def _http_requests_rate(selector: str) -> str:
+    # Use histogram _count as a fallback for frameworks (notably Spring) that
+    # expose no separate request counter. A positive Counter wins when both
+    # families report the same requests.
+    return f"({_sum_family_rate(_HTTP_COUNTERS, selector)} or {_sum_family_rate(_HTTP_HISTOGRAM_COUNTS, selector)})"
+
+
+def _http_5xx_rate(selector: str) -> str:
+    def family_5xx(name: str) -> str:
+        error_series = []
+        status_series = []
+        for label in ("status", "status_code", "status_code_class"):
+            error_selector = selector[:-1] + f',{label}=~"5..|5xx"' + "}"
+            present_selector = selector[:-1] + f',{label}=~".+"' + "}"
+            error_series.append(f"rate({name}{error_selector}[5m])")
+            status_series.append(f"rate({name}{present_selector}[5m])")
+        errors = f"sum({_vector_or(error_series)})"
+        has_status = f"(sum({_vector_or(status_series)}) * 0)"
+        # Preserve a true zero when a family has status labels but no 5xx
+        # samples; an absent family falls through to the next family.
+        return f"({errors} or {has_status})"
+
+    def families_5xx(names: tuple[str, ...]) -> str:
+        return " or ".join(family_5xx(name) for name in names)
+
+    return f"({families_5xx(_HTTP_COUNTERS)} or {families_5xx(_HTTP_HISTOGRAM_COUNTS)})"
+
+
+def _http_histogram_quantile(
+    q: float, selector: str, project_id: str, *, allow_global_fallback: bool
+) -> str:
+    route_distributions = " or ".join(
+        f"sum by (le) (rate({name}{selector}[5m]))" for name in _HTTP_ROUTE_BUCKETS
+    )
+    route_quantile = f"histogram_quantile({q}, {route_distributions})"
+    if not allow_global_fallback:
+        return route_quantile
+    global_selector = f'{{project_id="{project_id}",component="application"}}'
+    global_quantile = (
+        f"histogram_quantile({q}, sum by (le) "
+        f"(rate(http_request_duration_highr_seconds_bucket{global_selector}[5m])))"
+    )
+    return f"({route_quantile} or {global_quantile})"
+
+
+def project_metric_promql(
+    metric: str,
+    project_id: UUID,
+    *,
+    route: str | None = None,
+    route_label: str | None = None,
+    compose_project: str | None = None,
+    compose_services: list[str] | None = None,
+) -> str | None:
     """Return the canonical PromQL used by both the UI and LLM tools."""
     pid = str(project_id)
     node = f'{{project_id="{pid}",component="node"}}'
     node_idle = f'{{project_id="{pid}",component="node",mode="idle"}}'
-    node_disk = f'{{project_id="{pid}",component="node",fstype!~"tmpfs|overlay"}}'
+    node_disk = f'{{project_id="{pid}",component="node",fstype!~"tmpfs|overlay|rootfs"}}'
+    node_disk_usage = f"100 * (1 - node_filesystem_avail_bytes{node_disk} / node_filesystem_size_bytes{node_disk})"
     app = f'{{project_id="{pid}",component="application"}}'
-    app_errors = f'{{project_id="{pid}",component="application",status=~"5.."}}'
     if route is not None:
-        import json
-
-        route_filter = ",route=" + json.dumps(route, ensure_ascii=False)
+        label = route_label or "route"
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", label):
+            raise ValueError("route_label must be a Prometheus label name")
+        route_filter = "," + label + "=" + _promql_quote(route)
         app = app[:-1] + route_filter + "}"
-        app_errors = app_errors[:-1] + route_filter + "}"
     gpu = f'{{project_id="{pid}",component="gpu"}}'
     database = f'{{project_id="{pid}",component="database"}}'
+    app_total = _http_requests_rate(app)
+    app_5xx = _http_5xx_rate(app)
+    container_matchers = [f'project_id="{pid}"', 'component="container"']
+    if compose_project:
+        container_matchers.append(
+            "container_label_com_docker_compose_project=" + _promql_quote(compose_project)
+        )
+    container = "{" + ",".join(container_matchers) + "}"
+    container_disk = container
+    if compose_project and compose_services:
+        service_pattern = "|".join(
+            _promql_regex_literal(service) for service in compose_services if service
+        )
+        if service_pattern:
+            container_disk = (
+                "{project_id="
+                + _promql_quote(pid)
+                + ',component="container",name=~'
+                + _promql_quote(
+                    f"^/?{_promql_regex_literal(compose_project)}[-_](?:{service_pattern})[-_][0-9]+$"
+                )
+                + "}"
+            )
     expressions = {
         "host.exporter.up": f"min(up{node})",
         "host.cpu.percent": f"100 - (avg(rate(node_cpu_seconds_total{node_idle}[5m])) * 100)",
         "host.memory.percent": f"(1 - node_memory_MemAvailable_bytes{node} / node_memory_MemTotal_bytes{node}) * 100",
         "host.memory.available_bytes": f"node_memory_MemAvailable_bytes{node}",
-        "host.disk.usage_percent": f"max((1 - node_filesystem_avail_bytes{node_disk} / node_filesystem_size_bytes{node_disk}) * 100)",
-        "host.disk.free_bytes": f"min(node_filesystem_avail_bytes{node_disk})",
+        "host.disk.usage_percent": f"max({node_disk_usage})",
+        "host.disk.free_bytes": f"min(node_filesystem_avail_bytes{node_disk} and on (device) topk(1, {node_disk_usage}))",
         "host.disk.read_bytes_per_sec": f"sum(rate(node_disk_read_bytes_total{node}[5m]))",
         "host.disk.write_bytes_per_sec": f"sum(rate(node_disk_written_bytes_total{node}[5m]))",
         "host.net.rx_bytes_per_sec": f"sum(rate(node_network_receive_bytes_total{node}[5m]))",
         "host.net.tx_bytes_per_sec": f"sum(rate(node_network_transmit_bytes_total{node}[5m]))",
         "host.load.1m": f"node_load1{node}",
         "host.gpu.exporter.up": f"min(up{gpu})",
-        "host.gpu.available": f"count(DCGM_FI_DEV_GPU_UTIL{gpu})",
-        "host.gpu.utilization_percent": f"avg(DCGM_FI_DEV_GPU_UTIL{gpu})",
-        "host.gpu.memory_percent": f"100 * sum(DCGM_FI_DEV_FB_USED{gpu}) / clamp_min(sum(DCGM_FI_DEV_FB_USED{gpu}) + sum(DCGM_FI_DEV_FB_FREE{gpu}), 1)",
-        "host.gpu.temperature_celsius": f"max(DCGM_FI_DEV_GPU_TEMP{gpu})",
-        "host.gpu.power_watts": f"sum(DCGM_FI_DEV_POWER_USAGE{gpu})",
+        "host.gpu.available": f"count(DCGM_FI_DEV_GPU_UTIL{gpu}) or count(nvidia_smi_gpu_info{gpu})",
+        "host.gpu.utilization_percent": f"avg(DCGM_FI_DEV_GPU_UTIL{gpu}) or (100 * avg(nvidia_smi_utilization_gpu_ratio{gpu}))",
+        "host.gpu.memory_percent": f"(100 * sum(DCGM_FI_DEV_FB_USED{gpu}) / clamp_min(sum(DCGM_FI_DEV_FB_USED{gpu}) + sum(DCGM_FI_DEV_FB_FREE{gpu}), 1)) or (100 * sum(nvidia_smi_memory_used_bytes{gpu}) / clamp_min(sum(nvidia_smi_memory_total_bytes{gpu}), 1))",
+        "host.gpu.temperature_celsius": f"max(DCGM_FI_DEV_GPU_TEMP{gpu}) or max(nvidia_smi_temperature_gpu{gpu})",
+        "host.gpu.power_watts": f"sum(DCGM_FI_DEV_POWER_USAGE{gpu}) or sum(nvidia_smi_power_draw_watts{gpu})",
         "app.up": f"min(up{app})",
-        "app.http.rps": f"sum(rate(http_requests_total{app}[5m]))",
-        "app.http.error_rate": f"sum(rate(http_requests_total{app_errors}[5m])) / clamp_min(sum(rate(http_requests_total{app}[5m])), 1)",
-        "app.http.availability": f"100 * (1 - sum(rate(http_requests_total{app_errors}[5m])) / clamp_min(sum(rate(http_requests_total{app}[5m])), 1))",
-        "app.http.p95_ms": f"histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{app}[5m]))) * 1000",
-        "app.http.p99_ms": f"histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{app}[5m]))) * 1000",
+        "app.http.rps": app_total,
+        "app.http.error_rate": f"({app_5xx} / clamp_min({app_total}, 1)) and ({app_total} > 0)",
+        "app.http.availability": f"(100 * (1 - {app_5xx} / clamp_min({app_total}, 1))) and ({app_total} > 0)",
+        "app.http.p95_ms": f"({_http_histogram_quantile(0.95, app, pid, allow_global_fallback=route is None)} and ({app_total} > 0)) * 1000",
+        "app.http.p99_ms": f"({_http_histogram_quantile(0.99, app, pid, allow_global_fallback=route is None)} and ({app_total} > 0)) * 1000",
+        "container.count": f"count(container_last_seen{container})",
+        "container.status.last_seen": f"container_last_seen{container}",
+        "container.cpu.cores": f"sum by (name, container_label_com_docker_compose_service) (rate(container_cpu_usage_seconds_total{container}[5m]))",
+        "container.cpu.percent": f"100 * sum by (name, container_label_com_docker_compose_service) (rate(container_cpu_usage_seconds_total{container}[5m]))",
+        "container.memory.working_set_bytes": f"container_memory_working_set_bytes{container}",
+        "container.memory.limit_bytes": f"container_spec_memory_limit_bytes{container}",
+        # A zero limit means the container is unlimited. Dividing by 1 turns
+        # bytes into a fictitious multi-billion-percent usage; filter these
+        # series instead so the overview can report "no hard limit".
+        "container.memory.usage_percent": f"100 * container_memory_working_set_bytes{container} / (container_spec_memory_limit_bytes{container} > 0)",
+        "container.disk.usage_bytes": (
+            f"sum by (project_id, component, name, container_label_com_docker_compose_service) (container_fs_usage_bytes{container}) "
+            f"or sum by (project_id, component, name, container_label_com_docker_compose_service) (oncall_container_writable_layer_bytes{container}) "
+            f"or sum by (project_id, component, name, container_label_com_docker_compose_service) (container_fs_usage_bytes{container_disk})"
+        ),
+        "container.network.rx_bytes_per_sec": f"sum by (name, container_label_com_docker_compose_service) (rate(container_network_receive_bytes_total{container}[5m]))",
+        "container.network.tx_bytes_per_sec": f"sum by (name, container_label_com_docker_compose_service) (rate(container_network_transmit_bytes_total{container}[5m]))",
         "process.target.alive": f"count(process_start_time_seconds{app})",
         "process.target.count": f"count(process_start_time_seconds{app})",
         "process.target.rss_bytes_sum": f"sum(process_resident_memory_bytes{app})",
@@ -76,6 +200,7 @@ def project_metric_promql(metric: str, project_id: UUID, *, route: str | None = 
         "db.deadlocks_total": f"oncall_postgres_deadlocks_total{database}",
         "db.cache_hit_percent": f"oncall_postgres_cache_hit_percent{database}",
         "db.replication_lag_seconds": f"oncall_postgres_replication_lag_seconds{database}",
+        "db.slow_queries": f"oncall_postgres_slow_queries{database}",
     }
     return expressions.get(metric)
 
@@ -114,6 +239,11 @@ class PrometheusClient:
     async def status(self) -> dict:
         return await self._get("/api/v1/status/buildinfo", {})
 
+    async def alerts(self) -> list[dict]:
+        """Read Prometheus' current pending/firing alert instances."""
+        data = await self._get("/api/v1/alerts", {})
+        return list(data.get("alerts") or [])
+
 
 def _target_from_url(raw_url: str) -> tuple[str, str, str]:
     parsed = urlsplit(raw_url)
@@ -129,6 +259,11 @@ def _yaml_quote(value: str) -> str:
 
 def _promql_quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _promql_regex_literal(value: str) -> str:
+    # Hyphens are ordinary characters outside a character class in RE2.
+    return re.escape(value).replace(r"\-", "-")
 
 
 def _rule(
@@ -179,13 +314,14 @@ def _project_rules(
 
     app_selector = selector('component="application"')
     node_selector = selector('component="node"')
-    error_selector = selector('status=~"5.."')
     disk_selector = selector('fstype!~"tmpfs|overlay"')
-    container_matchers = ['container!=""']
+    container_matchers = ['component="container"']
     if compose_project:
         container_matchers.append(
             "container_label_com_docker_compose_project=" + _promql_quote(compose_project)
         )
+    else:
+        container_matchers.append('name!=""')
     if compose_services:
         service_pattern = "|".join(
             service.replace("\\", "\\\\").replace("|", "\\|")
@@ -226,7 +362,7 @@ def _project_rules(
         ),
         _rule(
             "OncallApplicationErrorRateHigh",
-            f"(sum(rate(http_requests_total{error_selector}[5m])) / clamp_min(sum(rate(http_requests_total{selector()}[5m])), 1)) > 0.10",
+            f"(({_http_5xx_rate(app_selector)} / clamp_min({_http_requests_rate(app_selector)}, 1)) > 0.10) and ({_http_requests_rate(app_selector)} > 0)",
             project_id=pid,
             project_name=pname,
             category="application",
@@ -237,7 +373,7 @@ def _project_rules(
         ),
         _rule(
             "OncallApplicationLatencyHigh",
-            f"histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{selector()}[5m]))) > 1.5",
+            f"{_http_histogram_quantile(0.95, app_selector, pid, allow_global_fallback=True)} > 1.5",
             project_id=pid,
             project_name=pname,
             category="application",
@@ -245,6 +381,17 @@ def _project_rules(
             duration="5m",
             summary="应用 P95 延迟过高",
             description="过去 5 分钟应用 P95 延迟超过 1.5 秒。",
+        ),
+        _rule(
+            "OncallHostCpuHigh",
+            f"(100 - (avg(rate(node_cpu_seconds_total{selector('component=\"node\",mode=\"idle\"')}[5m])) * 100)) > 85",
+            project_id=pid,
+            project_name=pname,
+            category="host",
+            severity="warning",
+            duration="10m",
+            summary="服务器 CPU 使用率过高",
+            description="服务器 CPU 使用率超过 85%，且已经持续 10 分钟。",
         ),
         _rule(
             "OncallHostMemoryHigh",
@@ -306,6 +453,17 @@ def _project_rules(
                     description="数据库存在锁等待，且已经持续 5 分钟。",
                 ),
                 _rule(
+                    "OncallDatabaseDeadlocks",
+                    f"increase(oncall_postgres_deadlocks_total{selector()}[5m]) > 0",
+                    project_id=pid,
+                    project_name=pname,
+                    category="database",
+                    severity="warning",
+                    duration="1m",
+                    summary="数据库最近发生死锁",
+                    description="过去 5 分钟内检测到 PostgreSQL 死锁。",
+                ),
+                _rule(
                     "OncallDatabaseLongTransaction",
                     f"oncall_postgres_long_transactions{selector()} > 0",
                     project_id=pid,
@@ -327,6 +485,17 @@ def _project_rules(
                     summary="数据库复制延迟过高",
                     description="PostgreSQL 复制延迟超过 60 秒，且已经持续 5 分钟。",
                 ),
+                _rule(
+                    "OncallDatabaseSlowQueries",
+                    f"oncall_postgres_slow_queries{selector()} > 0",
+                    project_id=pid,
+                    project_name=pname,
+                    category="database",
+                    severity="warning",
+                    duration="5m",
+                    summary="数据库存在持续慢 SQL",
+                    description="至少一个 SQL 指纹出现过超过慢查询阈值的单次执行，并持续 5 分钟。",
+                ),
             ]
         )
     if has_container_metrics:
@@ -346,7 +515,7 @@ def _project_rules(
                 ),
                 _rule(
                     "OncallContainerMemoryHigh",
-                    f"100 * container_memory_working_set_bytes{container_selector} / clamp_min(container_spec_memory_limit_bytes{container_selector}, 1) > 90",
+                    f"100 * container_memory_working_set_bytes{container_selector} / (container_spec_memory_limit_bytes{container_selector} > 0) > 90",
                     project_id=pid,
                     project_name=pname,
                     category="container",
@@ -366,8 +535,41 @@ def _project_rules(
                     summary="Docker 容器 CPU 过高",
                     description="单个容器 CPU 使用率接近一个完整核心，且已经持续 10 分钟。",
                 ),
+                _rule(
+                    "OncallContainerOomKilled",
+                    f"increase(container_oom_events_total{container_selector}[5m]) > 0",
+                    project_id=pid,
+                    project_name=pname,
+                    category="container",
+                    severity="critical",
+                    duration="1m",
+                    summary="Docker 容器最近发生 OOM",
+                    description="过去 5 分钟内容器发生过内存不足终止。",
+                ),
             ]
         )
+        if compose_project and compose_services:
+            for service in sorted(set(x for x in compose_services if x)):
+                safe_service = re.sub(r"[^A-Za-z0-9_]", "_", service)
+                expected_container = selector(
+                    'component="container",container_label_com_docker_compose_project='
+                    + _promql_quote(compose_project)
+                    + ',container_label_com_docker_compose_service='
+                    + _promql_quote(service)
+                )
+                rules.append(
+                    _rule(
+                        f"OncallContainerStopped_{safe_service}",
+                        f"absent(container_last_seen{expected_container}) == 1",
+                        project_id=pid,
+                        project_name=pname,
+                        category="container",
+                        severity="critical",
+                        duration="2m",
+                        summary=f"容器服务 {service} 已停止或未运行",
+                        description=f"cAdvisor 连续 2 分钟没有发现 Compose 服务 {service} 的运行容器。",
+                    )
+                )
     return rules
 
 
@@ -402,6 +604,8 @@ class PrometheusProvisioner:
             by_project.setdefault(source.project_id, []).append(source)
 
         targets: list[dict] = []
+        settings = get_settings()
+        proxy_servers = getattr(settings, "prometheus_proxy_server_scrapes", False)
         for project in projects:
             server = servers.get(project.server_id)
             if server:
@@ -412,6 +616,11 @@ class PrometheusProvisioner:
                 ]:
                     if not raw_url:
                         continue
+                    if proxy_servers:
+                        raw_url = (
+                            settings.prometheus_scrape_base_url.rstrip("/")
+                            + f"/api/prometheus/projects/{project.id}/server-metrics/{component}"
+                        )
                     address, path, scheme = _target_from_url(raw_url)
                     targets.append(
                         {
@@ -426,6 +635,8 @@ class PrometheusProvisioner:
                             },
                         }
                     )
+                    if proxy_servers and settings.prometheus_scrape_token:
+                        targets[-1]["labels"]["__param_token"] = settings.prometheus_scrape_token
             for source in by_project.get(project.id, []):
                 if get_settings().prometheus_proxy_application_scrapes:
                     raw_url = (

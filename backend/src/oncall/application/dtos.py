@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -117,6 +118,13 @@ class MetricsSourceDTO(BaseModel):
             raise ValueError("metrics source values must not be blank")
         return value
 
+    @field_validator("route_label")
+    @classmethod
+    def metrics_route_label(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
+            raise ValueError("route_label must be a Prometheus label name")
+        return value
+
     @field_validator("url")
     @classmethod
     def metrics_http_url(cls, value: str) -> str:
@@ -155,8 +163,8 @@ class MetricsDiscoverDTO(BaseModel):
     @classmethod
     def discover_route_label(cls, value: str) -> str:
         value = value.strip()
-        if not value:
-            raise ValueError("route_label must not be blank")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
+            raise ValueError("route_label must be a Prometheus label name")
         return value
 
 
@@ -215,7 +223,7 @@ class PythonProjectOnboardDTO(BaseModel):
     description: str = ""
     environment: Literal["production"] = "production"
     metrics_url: str
-    database_url: str
+    database_url: str | None = None
     compose_project: str | None = None
     compose_services: list[str] = Field(default_factory=list, max_length=50)
     poll_interval: int = Field(default=30, ge=10, le=86400)
@@ -229,7 +237,7 @@ class PythonProjectOnboardDTO(BaseModel):
             raise ValueError("project name must not be blank")
         return value
 
-    @field_validator("metrics_url", "database_url")
+    @field_validator("metrics_url")
     @classmethod
     def onboard_url_trim(cls, value: str) -> str:
         value = value.strip()
@@ -237,14 +245,18 @@ class PythonProjectOnboardDTO(BaseModel):
             raise ValueError("URL must not be blank")
         return value
 
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def onboard_optional_database_url(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
     @model_validator(mode="after")
     def has_observation_target(self) -> PythonProjectOnboardDTO:
-        # Keep an explicit model-level validation so API clients receive a
-        # stable domain error even if the fields become optional in the future.
-        if not self.metrics_url or not self.database_url:
-            raise ValueError(
-                "metrics_url and database_url are required for remote Python onboarding"
-            )
+        if not self.metrics_url:
+            raise ValueError("metrics_url is required for remote Python onboarding")
         return self
 
 

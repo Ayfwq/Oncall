@@ -21,7 +21,7 @@ from oncall.application.dtos import (
 )
 from oncall.application.project_service import ProjectService
 from oncall.application.server_service import MonitoredServerService, to_dto
-from oncall.infrastructure.db.models import AlertmanagerAlert, MonitoredServer
+from oncall.infrastructure.db.models import MonitoredServer
 from oncall.infrastructure.db.session import get_session
 
 logger = logging.getLogger(__name__)
@@ -101,7 +101,11 @@ async def test_python_project_draft(
     server_dto = to_dto(server)
     server_dto.collector_token = MonitoredServerService(db).collector_token(server)
     try:
-        database = ProjectService.database_profile_from_url(dto.database_url)
+        database = (
+            ProjectService.database_profile_from_url(dto.database_url)
+            if dto.database_url
+            else None
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     config = ProjectRuntimeConfig(
@@ -126,7 +130,7 @@ async def test_python_project_draft(
                 enabled=True,
             )
         ],
-        database_profiles=[database],
+        database_profiles=[database] if database else [],
     )
     snap = await ProjectProbe().run(project_id, config)
     required = ("server", "prometheus")
@@ -139,42 +143,120 @@ async def test_python_project_draft(
         for key in required
     ]
     sources = (snap.resources.get("prometheus") or {}).get("sources") or []
-    has_http_metrics = any(int(x.get("routes", 0) or 0) > 0 for x in sources if x.get("ok"))
+    has_http_metrics = any(
+        bool(x.get("http_request_metrics")) for x in sources if x.get("ok")
+    )
+    has_http_status = any(
+        bool(x.get("http_status_metrics")) for x in sources if x.get("ok")
+    )
     has_process_metrics = any(bool(x.get("process_metrics")) for x in sources if x.get("ok"))
     warnings = []
+    container = (snap.resources.get("server") or {}).get("container") or {}
+    container_capabilities = container.get("capabilities") or {}
+    if checks[0]["ok"] and "host.disk.usage_percent" not in snap.signals:
+        warnings.append("Node Exporter 没有提供可识别的主机文件系统用量，主机磁盘指标暂不可用。")
+    if container.get("ok") and dto.compose_project not in container.get("compose_projects", []):
+        warnings.append(
+            "cAdvisor 没有返回该 Compose 项目的容器 CPU 或内存样本。"
+            "请核对 Compose 项目名、容器运行状态和 cAdvisor 的 Docker/containerd 挂载。"
+        )
+    found_services = set(container.get("compose_services", []))
+    missing_services = sorted(set(dto.compose_services) - found_services)
+    if container.get("ok") and missing_services:
+        warnings.append(
+            "cAdvisor 尚未返回这些 Compose 服务的容器指标："
+            + ", ".join(missing_services)
+            + "。请确认服务名填写正确且容器处于运行状态。"
+        )
+    if container.get("ok") and not container_capabilities.get("disk"):
+        warnings.append(
+            "cAdvisor 没有返回 Compose 容器各自的文件系统用量；主机磁盘可监控，容器磁盘用量暂不可用。"
+        )
     if checks[-1]["ok"] and not has_http_metrics:
         warnings.append(
             "指标地址可访问，但没有识别到带路由和状态码的 HTTP 指标；请求率、错误率和延迟规则暂时没有有效数据。"
+        )
+    if checks[-1]["ok"] and has_http_metrics and not has_http_status:
+        warnings.append(
+            "检测到了请求数，但没有找到携带状态码的 HTTP Counter；5xx 错误率暂时无法计算。"
         )
     if checks[-1]["ok"] and not has_process_metrics:
         warnings.append(
             "指标地址可访问，但没有识别到 Python process_* 指标；进程 CPU、内存、文件数和运行时长暂时没有有效数据。"
         )
+    has_http_latency = any(
+        bool(x.get("http_latency_histogram")) for x in sources if x.get("ok")
+    )
+    if checks[-1]["ok"] and has_http_metrics and not has_http_latency:
+        warnings.append(
+            "检测到了请求数和状态码，但没有 HTTP 延迟直方图；P95/P99 不能由当前指标计算。"
+        )
     observability = snap.resources.get("observability") or {}
     log_result = observability.get("logs") or {}
     database_result = observability.get("database") or {}
-    checks.extend(
-        [
-            {"key": "logs", "ok": bool(log_result.get("ok")), "error": log_result.get("error")},
+    checks.append({"key": "logs", "ok": bool(log_result.get("ok")), "error": log_result.get("error")})
+    if dto.database_url:
+        checks.append(
             {
                 "key": "database",
                 "ok": bool(database_result.get("ok")),
                 "error": database_result.get("error"),
-            },
-        ]
-    )
+            }
+        )
+        database_capabilities = database_result.get("capabilities") or {}
+        if not database_capabilities.get("slow_sql_logging"):
+            warnings.append(
+                "PostgreSQL 慢查询日志未启用；请设置 log_min_duration_statement（例如 500ms），并确认 PostgreSQL 日志可由 Docker Collector 读取。"
+            )
+    else:
+        warnings.append("未配置 PostgreSQL；主机、容器、HTTP 和日志监控仍可使用，数据库指标跳过。")
+    capabilities = {
+        "host_metrics": "host.cpu.percent" in snap.signals,
+        "host_disk": "host.disk.usage_percent" in snap.signals,
+        "gpu_metrics": "host.gpu.available" in snap.signals,
+        "container_metrics": bool(container.get("ok"))
+        and dto.compose_project in container.get("compose_projects", []),
+        "container_cpu": bool(container_capabilities.get("cpu")),
+        "container_memory": bool(container_capabilities.get("memory")),
+        "container_disk": bool(container_capabilities.get("disk")),
+        "container_status": bool(dto.compose_project and dto.compose_services)
+        and not missing_services,
+        "http_metrics": has_http_metrics,
+        "http_5xx": has_http_status,
+        "http_latency": has_http_latency,
+        "process_metrics": has_process_metrics,
+        "docker_logs": bool(log_result.get("ok")),
+        "database_health": bool(database_result.get("ok")) if dto.database_url else False,
+        "database_configured": bool(dto.database_url),
+        "slow_sql": bool((database_result.get("capabilities") or {}).get("slow_sql_logging"))
+        if dto.database_url
+        else False,
+        "slow_sql_statistics": bool((database_result.get("capabilities") or {}).get("slow_sql"))
+        if dto.database_url
+        else False,
+    }
+    required_capabilities = [
+        "host_metrics",
+        "host_disk",
+        "container_metrics",
+        "container_cpu",
+        "container_memory",
+        "container_disk",
+        "container_status",
+        "http_metrics",
+        "http_5xx",
+        "http_latency",
+        "docker_logs",
+    ]
+    if dto.database_url:
+        required_capabilities.extend(["database_health", "slow_sql"])
+    missing_capabilities = [key for key in required_capabilities if not capabilities[key]]
     return {
         "ok": all(x["ok"] for x in checks),
+        "coverage_complete": not missing_capabilities,
+        "missing_capabilities": missing_capabilities,
         "checks": checks,
-        "capabilities": {
-            "host_metrics": checks[0]["ok"],
-            "gpu_metrics": "host.gpu.available" in snap.signals,
-            "http_metrics": has_http_metrics,
-            "process_metrics": has_process_metrics,
-            "docker_logs": bool(log_result.get("ok")),
-            "database_health": bool(database_result.get("ok")),
-            "slow_sql": bool((database_result.get("capabilities") or {}).get("slow_sql")),
-        },
+        "capabilities": capabilities,
         "warnings": warnings,
         "signals": snap.signals,
         "collector_status": snap.collector_status,
@@ -306,6 +388,38 @@ async def discover_metrics(
     except Exception as exc:
         raise HTTPException(502, f"Prometheus 指标地址读取失败：{exc}")
     names = [family.name for family in families]
+    http_families = [
+        family
+        for family in families
+        if family.name.startswith(("http_", "starlette_", "django_", "flask_"))
+    ]
+    route_labels = {dto.route_label, "handler", "route", "uri", "view", "path"}
+    has_http_requests = any(
+        family.type == "counter"
+        and any(route_labels.intersection(sample.labels) for sample in family.samples)
+        for family in http_families
+    )
+    has_http_status = any(
+        family.type == "counter"
+        and any(
+            route_labels.intersection(sample.labels)
+            and {"status", "status_code", "status_code_class"}.intersection(sample.labels)
+            for sample in family.samples
+        )
+        for family in http_families
+    )
+    has_http_latency = any(
+        family.type == "histogram"
+        and any(sample.name.endswith("_bucket") and "le" in sample.labels for sample in family.samples)
+        for family in http_families
+    )
+    warnings = []
+    if not has_http_requests:
+        warnings.append("没有发现带路由标签的 HTTP 请求计数器，请求量和 5xx 指标不会有样本。")
+    elif not has_http_status:
+        warnings.append("请求计数器没有状态码标签，无法计算 5xx 错误率。")
+    if not has_http_latency:
+        warnings.append("没有发现 HTTP 延迟直方图，无法计算 P95/P99。")
     return {
         "source": {
             "name": "app",
@@ -318,10 +432,13 @@ async def discover_metrics(
             "families": names,
             "count": len(names),
             "has_process_metrics": any(x.startswith("process_") for x in names),
-            "has_http_metrics": any(
-                x.startswith(("http_", "starlette_", "django_", "flask_")) for x in names
-            ),
+            "has_http_metrics": bool(http_families),
+            "http_request_metrics": has_http_requests,
+            "http_5xx_metrics": has_http_status,
+            "http_latency_histogram": has_http_latency,
+            "p95_available": has_http_latency,
         },
+        "warnings": warnings,
         "alert_policy": "prometheus-managed",
     }
 
@@ -367,12 +484,34 @@ async def latest_project_snapshot(
 
     try:
         client = PrometheusClient()
+        config = await ProjectService(db).runtime_config(project.id)
+        compose_project = next(
+            (
+                str(source.parser_config.get("compose_project"))
+                for source in config.log_sources
+                if source.enabled and source.parser_config.get("compose_project")
+            ),
+            None,
+        )
+        compose_services = next(
+            (
+                list(source.parser_config.get("services") or [])
+                for source in config.log_sources
+                if source.enabled and source.parser_config.get("services")
+            ),
+            None,
+        )
+        metric_scope = {"compose_project": compose_project, "compose_services": compose_services}
         targets = await client.query(f'up{{project_id="{project.id}"}}')
         dashboard_metrics = [
             "host.exporter.up",
             "host.cpu.percent",
             "host.memory.percent",
             "host.disk.usage_percent",
+            "container.count",
+            "container.cpu.percent",
+            "container.memory.usage_percent",
+            "container.disk.usage_bytes",
             "app.up",
             "app.http.rps",
             "app.http.error_rate",
@@ -386,20 +525,34 @@ async def latest_project_snapshot(
             "db.deadlocks_total",
             "db.cache_hit_percent",
             "db.replication_lag_seconds",
+            "db.slow_queries",
         ]
 
         async def read_metric(key: str):
-            expression = project_metric_promql(key, project.id)
+            expression = project_metric_promql(key, project.id, **metric_scope)
             if not expression:
                 return key, None
             rows = await client.query(expression)
             if not rows:
                 return key, None
-            try:
-                value = float(rows[0].get("value", [0, None])[1])
-                return key, value if math.isfinite(value) else None
-            except (TypeError, ValueError, IndexError):
+            values = []
+            for row in rows:
+                try:
+                    value = float(row.get("value", [0, None])[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if math.isfinite(value):
+                    values.append(value)
+            if not values:
                 return key, None
+            # Container expressions return one series per service/container.
+            # Reduce them deliberately for the project overview instead of
+            # accidentally displaying whichever series Prometheus returned first.
+            if key in {"container.cpu.percent", "container.disk.usage_bytes"}:
+                return key, sum(values)
+            if key == "container.memory.usage_percent":
+                return key, max(values)
+            return key, values[0]
 
         metric_rows = await asyncio.gather(
             *(read_metric(key) for key in dashboard_metrics), return_exceptions=True
@@ -427,29 +580,28 @@ async def latest_project_snapshot(
             "resources": {"prometheus": {"error": str(exc)}},
             "collector_status": {"prometheus": {"ok": False, "error": str(exc)}},
         }
-    active = list(
-        (
-            await db.scalars(
-                select(AlertmanagerAlert)
-                .where(
-                    AlertmanagerAlert.project_id == project.id, AlertmanagerAlert.status == "firing"
-                )
-                .order_by(AlertmanagerAlert.received_at.desc())
-                .limit(50)
-            )
-        ).all()
-    )
-    snapshot["resources"]["active_alerts"] = [
-        {
-            "fingerprint": x.fingerprint,
-            "alertname": x.alertname,
-            "severity": x.severity,
-            "labels": x.labels,
-            "annotations": x.annotations,
-            "value": x.value,
+    try:
+        current_alerts = await PrometheusClient().alerts()
+        snapshot["resources"]["active_alerts"] = [
+            {
+                "alertname": (item.get("labels") or {}).get("alertname") or "PrometheusAlert",
+                "severity": (item.get("labels") or {}).get("severity", "warning"),
+                "labels": item.get("labels") or {},
+                "annotations": item.get("annotations") or {},
+                "value": item.get("value"),
+            }
+            for item in current_alerts
+            if item.get("state") == "firing"
+            and str((item.get("labels") or {}).get("project_id") or "") == str(project.id)
+        ][:50]
+        snapshot["resources"]["active_alerts_source"] = "prometheus"
+    except Exception as exc:  # noqa: BLE001
+        snapshot["resources"]["active_alerts"] = []
+        snapshot["resources"]["active_alerts_source"] = "unavailable"
+        snapshot["collector_status"]["prometheus"] = {
+            "ok": False,
+            "error": f"实时告警状态查询失败：{exc}",
         }
-        for x in active
-    ]
     return {
         "snapshot": snapshot,
         "collector_status": snapshot["collector_status"],

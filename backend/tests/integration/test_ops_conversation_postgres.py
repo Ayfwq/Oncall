@@ -18,9 +18,9 @@ from oncall.infrastructure.db.models import (
     User,
 )
 from oncall.infrastructure.db.session import SessionFactory
-from oncall.mcp.backend import ToolExecutionContext
-from oncall.mcp.client import MCPToolClient
-from oncall.mcp.http import execute_external
+from oncall.tools.context import ToolExecutionContext
+from oncall.tools.client import MCPToolClient
+from oncall.tools.http import execute_external
 from sqlalchemy import delete, select
 
 
@@ -165,7 +165,7 @@ async def test_active_alert_query_is_scoped_to_current_user(monkeypatch):
             assert result.data["alerts"][0]["severity"] == "警告"
             assert result.data["alerts"][0]["status"] == "待调查"
             monkeypatch.setattr(
-                "oncall.mcp.http.get_settings", lambda: SimpleNamespace(mcp_conversation_id=conv.id)
+                "oncall.tools.http.get_settings", lambda: SimpleNamespace(mcp_conversation_id=conv.id)
             )
             monkeypatch.setattr(
                 "oncall.application.workspace_service.ensure_local_user",

@@ -26,7 +26,7 @@ from oncall.infrastructure.db.models import (
     Message,
     User,
 )
-from oncall.mcp.contracts import ALLOWED_TOOLS
+from oncall.tools.definitions import ALLOWED_TOOLS
 from oncall.rag.embedding import get_embedding_provider
 from oncall.rag.milvus_store import MilvusKnowledgeIndex
 from oncall.security.redact import redact_text

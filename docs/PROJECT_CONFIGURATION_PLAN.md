@@ -11,6 +11,10 @@
 
 填写对应地址与 Collector Token，通过“测试服务器”后保存。删除配置不会远程卸载采集器；已有项目引用时会拒绝删除。
 
+服务器地址需要能从 Oncall API 访问。默认情况下，Prometheus 也需要能直接访问 Exporter。若 API 和 Prometheus 处于不同网络，可设置 `ONCALL_PROMETHEUS_PROXY_SERVER_SCRAPES=true`，并把 `ONCALL_PROMETHEUS_SCRAPE_BASE_URL` 设置为 Prometheus 能访问的 Oncall API 地址。同机 Windows API 与 Docker Desktop 的组合可填写 Exporter 的 Windows 回环地址，并用 `http://host.docker.internal:9900` 作为 Prometheus 访问 API 的地址。
+
+使用 containerd 镜像存储的 Docker 环境，cAdvisor 可能需要挂载 Docker 引擎所在主机的 containerd socket。若 socket 位于 `/run/containerd/containerd.sock`，在 cAdvisor 的启动命令中加上 `-v /run/containerd:/run/containerd:ro`。项目预检会提示 cAdvisor 是否返回了对应 Compose 项目的容器资源样本。
+
 ## 创建项目
 
 项目只填写：
@@ -24,6 +28,10 @@
 Compose 项目名用于把 cAdvisor 指标、Docker 日志和容器诊断限制在该项目，不会读取同机其他项目。一个服务器可以绑定多个项目，不需要重复安装采集器。
 
 创建前验证服务器、应用指标、日志匹配和数据库连接。创建后默认停用，确认状态后开启；平台自动生成 Prometheus target 与统一规则。
+
+Collector 必须能访问 PostgreSQL。如果连接串使用 Compose 服务名（如 `postgres`），把 Collector 接入该 Compose 网络。应用和数据库日志要能通过 `docker compose logs` 读取。慢 SQL 可通过 PostgreSQL 的 `log_min_duration_statement` 写入容器日志，再由 Oncall 查询。
+
+只使用网页时设置 `ONCALL_FEISHU_ENABLED=false`。在网页新建会话时选择目标项目，使诊断工具使用该项目的采集配置。
 
 ## MCP 查询
 

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from typing import Any
 
-METRIC_GROUPS = ["host", "service", "application", "process", "logs", "database", "gpu"]
+METRIC_GROUPS = [
+    "host", "container", "service", "application", "process", "logs", "database", "gpu"
+]
 DATABASE_CHECKS = [
     "availability",
     "connections",
@@ -33,7 +35,7 @@ WINDOW_FIELDS = {
 
 TOOL_SPECS: dict[str, dict[str, Any]] = {
     "query_active_alerts": {
-        "description": "查询当前用户所有项目在 PulseOps 中已记录、尚未恢复的告警事件；返回项目、级别、状态和最近观测时间。只读。",
+        "description": "从 Prometheus 查询当前用户所有项目处于 firing 状态的实时告警；返回项目、级别、规则、资源和观测时间。它不表示 Alertmanager 通知是否已送达，也不代替 Incident 历史。只读。",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     "query_incident_context": {
@@ -53,7 +55,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 "groups": {
                     "type": "array",
                     "items": {"type": "string", "enum": METRIC_GROUPS},
-                    "maxItems": 7,
+                    "maxItems": 8,
                 },
             },
             "additionalProperties": False,
@@ -72,7 +74,6 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 },
                 **WINDOW_FIELDS,
                 "route": {"type": "string", "minLength": 1},
-                "resource_key": {"type": "string", "minLength": 1},
                 "minutes": {"type": "integer", "minimum": 5, "maximum": 10080, "default": 30},
                 "include_samples": {"type": "boolean", "default": False},
             },

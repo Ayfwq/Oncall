@@ -73,6 +73,31 @@ INCIDENT_MARKERS = (
     "为什么会这样",
     "当前状态",
 )
+METRICS_OVERVIEW_MARKERS = (
+    "所有指标",
+    "全部指标",
+    "所有监控指标",
+    "全部监控指标",
+    "所有的监控指标",
+    "全部的监控指标",
+    "当前所有指标",
+    "当前全部指标",
+    "当前的所有指标",
+    "当前的全部指标",
+    "项目监控指标",
+    "当前监控指标",
+    "监控总览",
+    "完整监控总览",
+    "监控数据总览",
+    "完整指标总览",
+    "全量指标",
+    "指标全不全",
+    "指标覆盖",
+    "监控覆盖",
+    "监测哪些指标",
+    "监控到哪些指标",
+    "指标总览",
+)
 
 
 def classify_intent(
@@ -114,9 +139,33 @@ def classify_intent(
         return _route("casual_chat", False, False, False, False, False, "问候或身份类问题")
     is_ops = any(marker in text for marker in OPS_MARKERS)
     realtime = any(marker in text for marker in REALTIME_MARKERS)
+    if any(marker in text for marker in METRICS_OVERVIEW_MARKERS):
+        if not project_id:
+            return _route(
+                "clarification", True, False, False, True, True, "实时指标查询需要明确项目"
+            )
+        return _route(
+            "project_metrics_overview",
+            True,
+            False,
+            False,
+            True,
+            True,
+            "汇总已绑定项目的实时指标并检查容器状态",
+        )
     if realtime:
         if not project_id:
             return _route("clarification", is_ops, False, False, True, True, "实时查询需要明确项目")
+        if (
+            is_ops
+            and not incident_id
+            and any(marker in text for marker in ("查", "多少"))
+            and any(marker in text for marker in ("连接数", "连接使用率"))
+            and not any(marker in text for marker in ("排查", "历史", "趋势", "为什么", "原因", "怎么"))
+        ):
+            return _route(
+                "database_connections", True, False, False, True, True, "查询当前项目数据库连接"
+            )
         return _route(
             "project_query", True, True, False, True, True, "问题包含项目实时状态或诊断信号"
         )

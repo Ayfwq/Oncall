@@ -39,6 +39,19 @@ PYTHON_GPU_SIGNALS = (
     "host.gpu.power_watts",
 )
 
+CONTAINER_SIGNALS = (
+    "container.count",
+    "container.status.last_seen",
+    "container.cpu.cores",
+    "container.cpu.percent",
+    "container.memory.working_set_bytes",
+    "container.memory.limit_bytes",
+    "container.memory.usage_percent",
+    "container.disk.usage_bytes",
+    "container.network.rx_bytes_per_sec",
+    "container.network.tx_bytes_per_sec",
+)
+
 OBSERVABILITY_SIGNALS = (
     "log.collector.up",
     "log.error_count",
@@ -55,8 +68,11 @@ OBSERVABILITY_SIGNALS = (
     "db.slow_queries",
 )
 
-SUPPORTED_SIGNALS = frozenset((*PYTHON_SIGNALS, *PYTHON_GPU_SIGNALS, *OBSERVABILITY_SIGNALS))
+SUPPORTED_SIGNALS = frozenset(
+    (*PYTHON_SIGNALS, *PYTHON_GPU_SIGNALS, *CONTAINER_SIGNALS, *OBSERVABILITY_SIGNALS)
+)
 
 assert len(PYTHON_SIGNALS) == 24
 assert len(PYTHON_GPU_SIGNALS) == 6
+assert len(CONTAINER_SIGNALS) == 10
 assert len(OBSERVABILITY_SIGNALS) == 13

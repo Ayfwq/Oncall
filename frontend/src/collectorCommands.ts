@@ -45,7 +45,7 @@ export function cadvisorInstallCommand(): string {
   return [
     `docker pull ${CADVISOR_IMAGE}`,
     `(docker rm -f oncall-cadvisor >/dev/null 2>&1 || true)`,
-    `docker run -d --name oncall-cadvisor --restart unless-stopped --privileged --device=/dev/kmsg -p 8080:8080 -v /:/rootfs:ro -v /var/run:/var/run:ro -v /sys:/sys:ro -v /var/lib/docker/:/var/lib/docker:ro -v /dev/disk/:/dev/disk:ro ${CADVISOR_IMAGE}`,
+    `docker run -d --name oncall-cadvisor --restart unless-stopped --privileged --device=/dev/kmsg -p 8080:8080 -v /:/rootfs:ro -v /var/run:/var/run:ro -v /sys:/sys:ro -v /var/lib/docker/:/var/lib/docker:ro -v /dev/disk/:/dev/disk:ro $(if [ -S /run/containerd/containerd.sock ]; then printf '%s' '-v /run/containerd:/run/containerd:ro'; fi) ${CADVISOR_IMAGE}`,
     `for i in $(seq 1 10); do if curl --fail --silent --show-error --connect-timeout 2 --max-time 3 http://127.0.0.1:8080/metrics | grep -q '^container_'; then echo 'cAdvisor 安装成功'; exit 0; fi; sleep 1; done; echo 'cAdvisor 启动失败，最近日志如下：'; docker logs --tail=80 oncall-cadvisor; exit 1`,
   ].join(' && ')
 }

@@ -42,6 +42,36 @@ def test_realtime_metric_query_still_requires_project():
     assert route["requires_realtime"] is True
 
 
+def test_full_monitoring_metrics_request_uses_project_metrics_overview():
+    route = classify_intent(
+        "请重新查询这个项目当前的全部监控指标，列出主机、HTTP、四个容器、PostgreSQL 的实际值和未采到项。",
+        project_id="project-1",
+        incident_id=None,
+    )
+    assert route["intent"] == "project_metrics_overview"
+    assert route["requires_realtime"] is True
+    assert route["requires_knowledge"] is False
+
+
+def test_all_current_metrics_request_uses_project_metrics_overview():
+    route = classify_intent(
+        "当前项目所有指标有哪些？",
+        project_id="project-1",
+        incident_id=None,
+    )
+    assert route["intent"] == "project_metrics_overview"
+
+
+def test_monitoring_overview_request_does_not_fall_back_to_knowledge_rag():
+    route = classify_intent(
+        "请重新查询当前的完整监控总览，并列出主机、HTTP、容器、PostgreSQL 的实际读数和未采到项。",
+        project_id="project-1",
+        incident_id=None,
+    )
+    assert route["intent"] == "project_metrics_overview"
+    assert route["requires_knowledge"] is False
+
+
 def test_current_alert_list_uses_user_scoped_query_without_project():
     route = classify_intent("目前还有哪些异常告警呢？", project_id=None, incident_id=None)
     assert route["intent"] == "active_alerts"

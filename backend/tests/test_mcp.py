@@ -9,10 +9,10 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from oncall.domain.schemas import ToolResult
 from oncall.infrastructure.db.models import Conversation, Incident, Project
-from oncall.mcp.backend import ToolExecutionContext
-from oncall.mcp.client import MCPToolClient
-from oncall.mcp.contracts import ALLOWED_TOOLS, TOOL_SPECS, public_tool_specs, validate_tool_args
-from oncall.mcp.http import MCPHttpEndpoint, execute_external
+from oncall.tools.context import ToolExecutionContext
+from oncall.tools.client import MCPToolClient
+from oncall.tools.definitions import ALLOWED_TOOLS, TOOL_SPECS, public_tool_specs, validate_tool_args
+from oncall.tools.http import MCPHttpEndpoint, execute_external
 from starlette.applications import Starlette
 from starlette.routing import Route
 
@@ -23,10 +23,46 @@ def scoped_client():
 
 
 @pytest.mark.asyncio
+async def test_metric_history_respects_sample_visibility(monkeypatch):
+    import oncall.tools.service as backend_module
+    from oncall.tools.service import ToolService
+
+    project_id = uuid4()
+    ctx = ToolExecutionContext(project_id, None, uuid4())
+    config = SimpleNamespace(metrics_sources=[], log_sources=[])
+    service = SimpleNamespace(runtime_config=AsyncMock(return_value=config))
+    monkeypatch.setattr(backend_module, "ProjectService", lambda _: service)
+
+    class FakePrometheus:
+        async def query_range(self, *args):
+            return [
+                {
+                    "metric": {"instance": "node:9100"},
+                    "values": [[1000.0, "1.0"], [1030.0, "3.0"]],
+                }
+            ]
+
+    monkeypatch.setattr(backend_module, "PrometheusClient", FakePrometheus)
+    tools = ToolService(SimpleNamespace())
+
+    compact = await tools._metric_history({"metrics": ["host.cpu.percent"], "minutes": 30}, ctx)
+    compact_row = compact.data["series"][0]["result"][0]
+    assert compact.ok and compact_row["sample_count"] == 2
+    assert "values" not in compact_row
+    assert compact_row["sample_bounds"] == [[1000.0, "1.0"], [1030.0, "3.0"]]
+
+    detailed = await tools._metric_history(
+        {"metrics": ["host.cpu.percent"], "minutes": 30, "include_samples": True}, ctx
+    )
+    detailed_row = detailed.data["series"][0]["result"][0]
+    assert detailed.ok and len(detailed_row["values"]) == 2
+
+
+@pytest.mark.asyncio
 async def test_incident_context_uses_only_the_incident_alert_snapshot():
     from datetime import UTC, datetime
 
-    from oncall.mcp.backend import DiagnosticTools
+    from oncall.tools.service import ToolService
 
     project_id, incident_id, run_id = uuid4(), uuid4(), uuid4()
     incident = SimpleNamespace(
@@ -52,7 +88,7 @@ async def test_incident_context_uses_only_the_incident_alert_snapshot():
         scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: [evidence])),
         scalar=AsyncMock(return_value=evidence),
     )
-    result = await DiagnosticTools(db)._incident_context(
+    result = await ToolService(db)._incident_context(
         ToolExecutionContext(project_id, incident_id, run_id)
     )
     assert result.ok
@@ -113,9 +149,9 @@ async def test_streamable_http_auth_discovery_call_and_host_guard(monkeypatch):
         mcp_allowed_hosts=["testserver"],
         web_origin="http://testserver",
     )
-    monkeypatch.setattr("oncall.mcp.http.get_settings", lambda: settings)
+    monkeypatch.setattr("oncall.tools.http.get_settings", lambda: settings)
     execute = AsyncMock(return_value=ToolResult(ok=True, summary="查询完成", data={"lines": []}))
-    monkeypatch.setattr("oncall.mcp.http.execute_external", execute)
+    monkeypatch.setattr("oncall.tools.http.execute_external", execute)
     endpoint = MCPHttpEndpoint()
     app = Starlette(routes=[Route("/api/mcp", endpoint, methods=["GET", "POST", "DELETE"])])
     async with (
@@ -172,9 +208,9 @@ async def test_external_mcp_refuses_invalid_bound_scope(monkeypatch, invalid_sco
     async def factory():
         yield db
 
-    monkeypatch.setattr("oncall.mcp.http.SessionFactory", factory)
+    monkeypatch.setattr("oncall.tools.http.SessionFactory", factory)
     monkeypatch.setattr(
-        "oncall.mcp.http.get_settings", lambda: SimpleNamespace(mcp_conversation_id=conversation_id)
+        "oncall.tools.http.get_settings", lambda: SimpleNamespace(mcp_conversation_id=conversation_id)
     )
     monkeypatch.setattr(
         "oncall.application.workspace_service.ensure_local_user",
@@ -203,6 +239,10 @@ def test_tool_args_reject_scope_escape_and_bad_types():
     assert not ok
     ok, _ = validate_tool_args(
         "query_metric_history", {"metrics": ["host.cpu.percent"], "minutes": 0}
+    )
+    assert not ok
+    ok, _ = validate_tool_args(
+        "query_metric_history", {"metrics": ["host.cpu.percent"], "resource_key": "api"}
     )
     assert not ok
     ok, _ = validate_tool_args("query_metric_history", {"metrics": [30]})

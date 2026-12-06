@@ -16,8 +16,16 @@ class ProjectProbe:
     async def run(self, project_id, config) -> SnapshotDTO:
         if config.server is None:
             raise ValueError("remote Python monitoring requires a configured server")
+        log_config = next(
+            (source.parser_config or {} for source in config.log_sources if source.enabled),
+            {},
+        )
         integrations = [
-            ServerExportersIntegration(config.server),
+            ServerExportersIntegration(
+                config.server,
+                compose_project=log_config.get("compose_project"),
+                compose_services=log_config.get("services"),
+            ),
             PrometheusIntegration(None, project_id, config.metrics_sources, persist_state=False),
             RemoteObservabilityIntegration(
                 config.server, config.log_sources, config.database_profiles
@@ -31,8 +39,8 @@ class ProjectProbe:
                 return CollectResult(name=integration.name, ok=False, error=str(exc))
 
         results = await asyncio.gather(*(collect(x) for x in integrations))
-        signals: dict[str, float] = {}
-        resource_signals: dict[str, dict[str, float]] = {}
+        signals: dict[str, float | None] = {}
+        resource_signals: dict[str, dict[str, float | None]] = {}
         resources: dict = {}
         status: dict = {}
         for result in results:

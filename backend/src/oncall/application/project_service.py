@@ -140,7 +140,7 @@ class ProjectService:
 
     async def create_python(self, user_id: UUID, dto: PythonProjectOnboardDTO) -> Project:
         server = await self._server_for_user(dto.server_id, user_id)
-        database = self.database_profile_from_url(dto.database_url)
+        database = self.database_profile_from_url(dto.database_url) if dto.database_url else None
         config = ProjectCreateDTO(
             name=dto.name,
             server_id=server.id,
@@ -160,7 +160,7 @@ class ProjectService:
                     enabled=True,
                 )
             ],
-            database_profiles=[database],
+            database_profiles=[database] if database else [],
         )
         return await self.create(user_id, config)
 

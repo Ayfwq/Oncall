@@ -14,8 +14,9 @@ from oncall.bootstrap.config import get_settings
 from oncall.domain.schemas import ToolResult
 from oncall.infrastructure.db.models import AgentRun, Conversation, Incident, Project
 from oncall.infrastructure.db.session import SessionFactory
-from oncall.mcp.backend import DiagnosticTools, ToolExecutionContext
-from oncall.mcp.server import create_tool_server
+from oncall.tools.context import ToolExecutionContext
+from oncall.tools.service import ToolService
+from oncall.tools.server import create_tool_server
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +59,7 @@ async def execute_external(name: str, args: dict) -> ToolResult:
         await db.refresh(run)
         run_id = run.id
         try:
-            result = await DiagnosticTools(db).execute(
+            result = await ToolService(db).execute(
                 name, args, ToolExecutionContext(project_id, incident_id, run_id)
             )
         except Exception:

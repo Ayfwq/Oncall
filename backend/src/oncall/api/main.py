@@ -24,7 +24,7 @@ from oncall.application.workspace_service import ensure_local_user
 from oncall.bootstrap.logging import configure_logging, set_request_id
 from oncall.infrastructure.db.models import User
 from oncall.infrastructure.db.session import SessionFactory
-from oncall.mcp.http import mcp_http
+from oncall.tools.http import mcp_http
 
 logger = logging.getLogger(__name__)
 configure_logging(s.log_level, s.log_dir, s.log_retention_days, "api")

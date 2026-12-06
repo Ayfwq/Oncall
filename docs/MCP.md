@@ -5,7 +5,7 @@ PulseOps 的 9 个只读工具统一通过官方 Python MCP SDK 提供。目标�
 ## 内部调用
 
 ```text
-OncallAgent → MCPToolClient → MCP Server → DiagnosticTools
+OncallAgent → MCPToolClient → MCP Server → ToolService
                                           ├─ Prometheus
                                           ├─ Collector
                                           ├─ PostgreSQL
@@ -14,7 +14,7 @@ OncallAgent → MCPToolClient → MCP Server → DiagnosticTools
 
 平台内部使用 SDK 的进程内 MCP 传输，执行初始化、工具发现和调用，不增加网络请求、端口或独立服务。项目、事件和 AgentRun 由运行时注入，不属于模型可修改的工具参数。工具服务端保留参数校验、15 秒执行超时、只读范围、脱敏以及 ToolRun/RetrievalTrace 审计。
 
-工具定义与执行位于 `mcp/contracts.py`、`mcp/backend.py`；协议、客户端和 HTTP 入口分别位于 `mcp/server.py`、`mcp/client.py`、`mcp/http.py`。
+工具目录为 `backend/src/oncall/tools`。工具定义与执行位于 `definitions.py`、`service.py`；协议、客户端和 HTTP 入口分别位于 `server.py`、`client.py`、`http.py`。工具目录中的 `README.md` 列出了每个工具的代码入口及底层数据来源。
 
 ## 外部客户端
 
@@ -50,7 +50,7 @@ Authorization: Bearer <ONCALL_MCP_ACCESS_TOKEN>
 
 | MCP 工具 | 数据来源 |
 | --- | --- |
-| `query_active_alerts` | 当前会话用户的 PostgreSQL 告警 |
+| `query_active_alerts` | 当前用户项目在 Prometheus 中的 firing 告警 |
 | `query_incident_context` | 绑定事件的 PostgreSQL 上下文 |
 | `query_current_metrics` | Prometheus 当前指标 |
 | `query_metric_history` | Prometheus 历史指标 |

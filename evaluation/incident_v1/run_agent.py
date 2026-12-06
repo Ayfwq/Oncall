@@ -37,8 +37,8 @@ async def run_cases(cases, model_mode, timeout, concurrency=1):
         User,
     )
     from oncall.infrastructure.db.session import SessionFactory, engine
-    from oncall.mcp.backend import DiagnosticTools
-    from oncall.mcp.client import MCPToolClient
+    from oncall.tools.service import ToolService
+    from oncall.tools.client import MCPToolClient
     from sqlalchemy import select
 
     model = MockProvider() if model_mode == "mock" else get_model_provider()
@@ -94,7 +94,7 @@ async def run_cases(cases, model_mode, timeout, concurrency=1):
                 db.add(IncidentProcedureRevision(procedure_id=old.id, version=1, body=body, status="published"))
                 await db.commit()
 
-            class FixtureTools(DiagnosticTools):
+            class FixtureTools(ToolService):
                 async def _dispatch(self, name, args, ctx):
                     if ctx.project_id != project.id or ctx.incident_id != incident.id:
                         return ToolResult(ok=False, summary="回放项目或事件不匹配", error_code="REPLAY_SCOPE")

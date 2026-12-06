@@ -33,6 +33,27 @@ node_network_transmit_bytes_total{device="eth0"} 300
     assert resources["counters"]["net_rx_bytes"] == 500
 
 
+def test_node_exporter_chooses_a_real_filesystem_when_root_mount_is_not_exposed():
+    samples = parse(
+        """
+node_cpu_seconds_total{cpu="0",mode="idle"} 80
+node_cpu_seconds_total{cpu="0",mode="user"} 20
+node_memory_MemTotal_bytes 1000
+node_memory_MemAvailable_bytes 250
+node_filesystem_size_bytes{device="D-volume",mountpoint="/mnt/host/d",fstype="9p"} 1000
+node_filesystem_avail_bytes{device="D-volume",mountpoint="/mnt/host/d",fstype="9p"} 120
+node_filesystem_size_bytes{device="modules",mountpoint="/usr/lib/modules",fstype="ext4"} 100
+node_filesystem_avail_bytes{device="modules",mountpoint="/usr/lib/modules",fstype="ext4"} 99
+"""
+    )
+
+    signals, resources = ServerExportersIntegration._node_signals(samples)
+
+    assert signals["host.disk.usage_percent"] == pytest.approx(88)
+    assert signals["host.disk.free_bytes"] == 120
+    assert resources["disk_mountpoint"] == "/mnt/host/d"
+
+
 def test_dcgm_metrics_are_optional_and_normalized():
     samples = parse(
         """
@@ -56,6 +77,7 @@ def test_cadvisor_metrics_are_required_and_normalized():
         """
 container_cpu_usage_seconds_total{name="/oncall-api",id="abc"} 12
 container_memory_working_set_bytes{name="/oncall-api",id="abc"} 1024
+container_fs_usage_bytes{name="/oncall-api",id="abc"} 2048
 """
     )
     signals, resources = ServerExportersIntegration._container_signals(samples)
@@ -63,6 +85,7 @@ container_memory_working_set_bytes{name="/oncall-api",id="abc"} 1024
     assert signals["container.metrics.available"] == 1
     assert signals["container.count"] == 1
     assert resources["containers"] == ["/oncall-api"]
+    assert resources["capabilities"] == {"cpu": True, "memory": True, "disk": True}
 
 
 def test_wrong_prometheus_endpoint_is_rejected():
