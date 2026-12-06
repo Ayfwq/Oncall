@@ -14,7 +14,16 @@ OncallAgent → MCPToolClient → MCP Server → ToolService
 
 平台内部使用 SDK 的进程内 MCP 传输，执行初始化、工具发现和调用，不增加网络请求、端口或独立服务。项目、事件和 AgentRun 由运行时注入，不属于模型可修改的工具参数。工具服务端保留参数校验、15 秒执行超时、只读范围、脱敏以及 ToolRun/RetrievalTrace 审计。
 
-工具目录为 `backend/src/oncall/tools`。工具定义与执行位于 `definitions.py`、`service.py`；协议、客户端和 HTTP 入口分别位于 `server.py`、`client.py`、`http.py`。工具目录中的 `README.md` 列出了每个工具的代码入口及底层数据来源。
+工具实现在 [`backend/src/oncall/tools`](../backend/src/oncall/tools)。
+
+| 文件 | 职责 |
+| --- | --- |
+| `definitions.py` | 工具名称、说明、参数结构和参数校验 |
+| `context.py` | 项目、告警事件、运行记录和处置步骤上下文 |
+| `service.py` | 范围校验、超时控制、执行审计和工具分发 |
+| `server.py` | 通过 MCP Python SDK 发布工具定义并接收调用 |
+| `client.py` | Agent 的进程内调用入口 |
+| `http.py` | 外部 MCP HTTP 入口、身份校验和请求处理 |
 
 ## 外部客户端
 
@@ -48,17 +57,19 @@ Authorization: Bearer <ONCALL_MCP_ACCESS_TOKEN>
 
 ## 工具
 
-| MCP 工具 | 数据来源 |
-| --- | --- |
-| `query_active_alerts` | 当前用户项目在 Prometheus 中的 firing 告警 |
-| `query_incident_context` | 绑定事件的 PostgreSQL 上下文 |
-| `query_current_metrics` | Prometheus 当前指标 |
-| `query_metric_history` | Prometheus 历史指标 |
-| `search_logs` | Collector 应用日志，可按绝对时窗及结构化 request_id 过滤 |
-| `search_slow_sql_logs` | Collector 慢 SQL 日志事件；与数据库累计统计分别查询 |
-| `query_database_health` | Collector PostgreSQL 诊断 |
-| `query_runtime_resources` | Collector 容器运行资源 |
-| `search_knowledge` | 当前工作区知识库 |
+所有工具均由 `tools/service.py` 分发。下表路径相对于 `backend/src/oncall`。
+
+| MCP 工具 | 数据来源 | 处理入口 |
+| --- | --- | --- |
+| `query_active_alerts` | 当前用户项目在 Prometheus 中的 firing 告警 | `tools/service.py` 的 `_active_alerts` |
+| `query_incident_context` | 绑定事件的 PostgreSQL 上下文 | `tools/service.py` 的 `_incident_context` |
+| `query_current_metrics` | Prometheus 当前指标 | `tools/service.py` 的 `_current_metrics` |
+| `query_metric_history` | Prometheus 历史指标 | `tools/service.py` 的 `_metric_history` |
+| `search_logs` | Collector 应用日志，可按绝对时窗及结构化 request_id 过滤 | `integrations/observability.py` 的 `search_logs` |
+| `search_slow_sql_logs` | Collector 慢 SQL 日志事件，与数据库累计统计分别查询 | `integrations/observability.py` 的 `search_slow_sql_logs` |
+| `query_database_health` | Collector PostgreSQL 诊断 | `integrations/observability.py` 的 `query_database` |
+| `query_runtime_resources` | Collector 容器运行资源 | `integrations/observability.py` 的 `query_runtime_resources` |
+| `search_knowledge` | 当前工作区知识库 | `rag/retrieval.py` 的 `search` |
 
 所有工具标注 `readOnlyHint=true`、`destructiveHint=false`。返回同时包含 JSON 文本和结构化 ToolResult；失败返回 `isError=true` 及稳定错误码。不提供 restart、kill 或写 SQL 工具。
 

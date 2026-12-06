@@ -74,31 +74,24 @@ class SlowLogQuery(LogQuery):
 def _slow_event(message: str, fields: dict, minimum: int) -> dict | None:
     if fields.get("event") == "slow_sql":
         duration = fields.get("duration_ms")
-        statement = fields.get("query") or fields.get("statement")
     else:
         match = re.search(
-            r"\bduration:\s*([0-9]+(?:\.[0-9]+)?)\s*ms\s+(?:statement:\s*|execute\s+[^:]+:\s*)(.*)",
+            r"\bduration:\s*([0-9]+(?:\.[0-9]+)?)\s*ms\s+(?:statement:|execute\s+[^:]+:)",
             message,
-            re.IGNORECASE | re.DOTALL,
+            re.IGNORECASE,
         )
         if not match:
             return None
         duration = match[1]
-        statement = match[2]
     if not isinstance(duration, int | float | str) or isinstance(duration, bool):
         return None
     try:
         ms = float(duration)
     except (TypeError, ValueError, OverflowError):
         return None
-    if isinstance(duration, bool) or not math.isfinite(ms) or ms < minimum:
+    if not math.isfinite(ms) or ms < minimum:
         return None
     event: dict[str, float | bool | str] = {"duration_ms": ms}
-    if isinstance(statement, str) and statement.strip():
-        safe_statement = redact_text(statement.strip())
-        safe_statement = re.sub(r"'(?:''|[^'])*'", "'?'", safe_statement)
-        safe_statement = re.sub(r"\b\d+(?:\.\d+)?\b", "?", safe_statement)
-        event["query"] = safe_statement[:2000]
     if fields.get("event") == "slow_sql" and fields.get("synchronous") is True:
         event["synchronous"] = True
     for key in ("request_id", "trace_id", "query_id"):

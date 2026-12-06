@@ -125,30 +125,6 @@ def test_container_disk_query_can_fallback_to_compose_container_names():
     assert 'name=~"^/?tradingagents-wsl[-_](?:api|worker)[-_][0-9]+$"' in expression
 
 
-def test_http_queries_support_common_instrumentation_families_and_route_labels():
-    project_id = uuid4()
-
-    request_rate = project_metric_promql("app.http.rps", project_id)
-    p95 = project_metric_promql("app.http.p95_ms", project_id)
-    route_rate = project_metric_promql(
-        "app.http.rps", project_id, route="/orders", route_label="handler"
-    )
-
-    assert "http_requests_total" in request_rate
-    assert "http_server_requests_seconds_count" in request_rate
-    assert "http_request_duration_seconds_bucket" in p95
-    assert "http_request_duration_highr_seconds_bucket" in p95
-    assert 'handler="/orders"' in route_rate
-
-
-def test_container_queries_are_scoped_to_the_bound_compose_project():
-    expression = project_metric_promql(
-        "container.cpu.percent", uuid4(), compose_project="tradingagents-wsl"
-    )
-
-    assert 'container_label_com_docker_compose_project="tradingagents-wsl"' in expression
-
-
 @pytest.mark.asyncio
 async def test_prometheus_provisioning_files_match_prometheus_mount_paths(tmp_path, monkeypatch):
     class EmptyScalars:

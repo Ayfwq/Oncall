@@ -24,7 +24,7 @@ PyTorch / torchvision 为 Docling 的锁定依赖；评估依赖放在 `evaluati
 | `backend/src/oncall/domain` | 领域枚举、DTO 和查询窗口等基础规则 |
 | `backend/src/oncall/infrastructure` | 数据库模型、会话和外部持久化基础设施 |
 | `backend/src/oncall/agent` | Agent 调查图、上下文、路由和模型调用 |
-| `backend/src/oncall/tools` | 9 个诊断工具的定义、调用范围、执行审计和 MCP 接入；详见该目录的 `README.md` |
+| `backend/src/oncall/tools` | 9 个诊断工具的定义、调用范围、执行审计和 MCP 接入，详见 [MCP 工具接入](MCP.md#工具) |
 | `backend/src/oncall/integrations` | Prometheus、服务器采集器等外部系统适配 |
 | `backend/src/oncall/monitoring` | 指标目录、告警信号与项目配置探测 |
 | `backend/src/oncall/collector` | 安装在目标服务器上的采集 API |

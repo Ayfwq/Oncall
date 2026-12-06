@@ -19,10 +19,6 @@ def set_request_id(request_id: str) -> None:
     _request_id_var.set(request_id)
 
 
-def get_request_id() -> str:
-    return _request_id_var.get()
-
-
 class _RequestIdFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         record.request_id = _request_id_var.get()

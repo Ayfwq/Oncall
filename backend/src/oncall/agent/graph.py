@@ -31,11 +31,11 @@ from oncall.infrastructure.db.models import (
     IncidentEvidence,
     Notification,
 )
-from oncall.tools.context import ToolExecutionContext
-from oncall.tools.client import MCPToolClient
-from oncall.tools.definitions import ALLOWED_TOOLS
 from oncall.monitoring.signals import SUPPORTED_SIGNALS
 from oncall.security.redact import redact_text
+from oncall.tools.client import MCPToolClient
+from oncall.tools.context import ToolExecutionContext
+from oncall.tools.definitions import ALLOWED_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +86,17 @@ def build_knowledge_query(state: OncallState) -> str:
     is_incident = bool(anomaly or summary or state.get("incident_id"))
     if not is_incident:
         return current[:1000]
+
+    # Do not pollute an incident query with the generic monitor instruction.
+    generic_monitor_message = current.startswith("请基于当前 Incident")
+    parts = [x for x in (anomaly, summary) if x]
+    if current and not generic_monitor_message:
+        parts.append(current)
+    hint = _INCIDENT_QUERY_HINTS_BY_ALERT.get(anomaly)
+    if hint:
+        parts.append(hint)
+    parts.extend(("故障排查", "处理方案", "恢复验证"))
+    return " ".join(dict.fromkeys(x for x in parts if x))[:1000]
 
 
 def _current_metric_number(metrics: dict[str, Any], key: str) -> float | None:
@@ -322,17 +333,6 @@ def _metrics_overview_answer(metric_data: dict[str, Any], runtime_data: dict[str
         ]
     )
     return "\n".join(lines)
-
-    # Do not pollute an incident query with the generic monitor instruction.
-    generic_monitor_message = current.startswith("请基于当前 Incident")
-    parts = [x for x in (anomaly, summary) if x]
-    if current and not generic_monitor_message:
-        parts.append(current)
-    hint = _INCIDENT_QUERY_HINTS_BY_ALERT.get(anomaly)
-    if hint:
-        parts.append(hint)
-    parts.extend(("故障排查", "处理方案", "恢复验证"))
-    return " ".join(dict.fromkeys(x for x in parts if x))[:1000]
 
 
 def _citation_key(item: dict) -> str:

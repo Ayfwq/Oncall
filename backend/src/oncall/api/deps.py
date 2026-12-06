@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import Depends, Request
+from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from oncall.application.workspace_service import ensure_local_user
@@ -15,7 +15,3 @@ async def current_user(session: AsyncSession = Depends(get_session)) -> User:
     reads cookies or performs authentication.
     """
     return await ensure_local_user(session)
-
-
-def get_checkpointer(request: Request):
-    return getattr(request.app.state, "checkpointer", None)

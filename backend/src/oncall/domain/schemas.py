@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from .enums import AgentMode, IncidentStatus, Severity
+from .enums import IncidentStatus, Severity
 
 
 class ToolResult(BaseModel):
@@ -66,11 +66,3 @@ class AgentDecision(BaseModel):
     procedure_id: UUID | None = None
     procedure_version: int | None = Field(default=None, ge=1)
     procedure_step_id: str | None = Field(default=None, min_length=1, max_length=40)
-
-
-class AgentRunRequest(BaseModel):
-    conversation_id: UUID
-    project_id: UUID | None = None
-    incident_id: UUID | None = None
-    mode: AgentMode
-    user_message: str
